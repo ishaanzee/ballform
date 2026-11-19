@@ -702,6 +702,7 @@ def add_court_metrics(shots: list[ShotResult], player_frames: list[dict], balls:
             continue
         metrics, evidence = game["metrics"], game["evidence"]
         metrics.update({key: None for key in COURT_METRICS})
+        game.pop("shooter_floor_ft", None)
         game["limitations"] = [COURT_LIMITATION if item.startswith("No court calibration") else item
                                for item in game["limitations"]]
         near = by_frame.get(game["release_frame"])
@@ -734,6 +735,9 @@ def add_court_metrics(shots: list[ShotResult], player_frames: list[dict], balls:
         if shot_zone is not None:
             metrics.update({"shot_distance_ft": round(distance, 1), "shot_zone": shot_zone,
                             "shooter_court_x_ft": round(on_half[0], 1), "shooter_court_y_ft": round(on_half[1], 1)})
+            # Where the shooter stood in the calibration's own coordinates, before folding onto one half:
+            # the plane of the ball's flight (app/ball_flight.py) starts here.
+            game["shooter_floor_ft"] = [round(float(spot[0]), 2), round(float(spot[1]), 2)]
         if detail["jumped"]:
             where = (f"the shooter's feet ({detail['method']}) on the last grounded frame"
                      f"{'s' if len(detail['frames']) > 1 else ''} before take-off, "

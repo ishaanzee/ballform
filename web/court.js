@@ -336,6 +336,10 @@ window.courtCalibration = (() => {
     shooter_court_x_ft: 'Shooter across court (from lane centre)', shooter_court_y_ft: 'Shooter from baseline',
     separation_ft: 'Floor separation at release', contest_clearance_ft: 'Contest clearance (approx., feet)',
     visible_hand_clearance_ft: 'Visible hand clearance (approx., feet)'});
+  // Ball flight, fitted in the vertical plane from the shooter to the rim (app/ball_flight.py).
+  Object.assign(labels, {release_height_ft: 'Ball height at release', apex_height_ft: 'Top of the arc',
+    launch_angle_deg: 'Launch angle', entry_angle_deg: 'Entry angle at the rim', release_speed_ft_s: 'Release speed',
+    flight_time_s: 'Flight time to the rim', rim_depth_ft: 'Short (−) or long (+) of the rim centre'});
   function report(result) {
     const summary = result.court_calibration, auto = result.court_auto_calibration, note = q('#courtNote');
     note.classList.toggle('hidden', !summary && !auto);

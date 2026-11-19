@@ -37,6 +37,7 @@ from app.tracking import BallHandlerTracker, HandlerDecision, PoseTracker, jerse
 from app.rim import box_iou, detect_fixed_rim, fixed_hoop_candidates, track_detected_rims, track_marked_rim, xywh
 from app.vision import COURT_PROFILES, CutDetector, camera_profile, regions, validate_court
 from app.basketball import BasketballDetector, MODEL_FILENAME, MODEL_URL, MODEL_SHA256
+from app.ball_flight import add_flight_metrics
 from app.camera_tilt import camera_tilt
 from app.ball_select import CandidateCourtVision, StaticBallFilter, enabled as static_ball_filter_enabled
 from app.pose import EXPORT_SHAPES, CoreMLPose, TorchPose, export_path
@@ -815,6 +816,7 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
             game_summary = analyze_game_shots(shots, player_frames, observed_balls, fps, width / height,
                                               min_torso=10 / height)
             add_court_metrics(shots, player_frames, observed_balls, court_map, game_summary)
+        add_flight_metrics(shots, observed_balls, court_map, scoring_rim)
         if output_dir is not None:
             # Smoothed per-player floor trajectories; saved for review, not used by any shot metric.
             trajectories = floor_trajectories(player_frames, court_map, cut_frames)

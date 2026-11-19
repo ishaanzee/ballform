@@ -164,3 +164,33 @@ Still unknown (6): a dunk whose last contact was found after the ball went throu
 
 Form mode reports 2D image-plane estimates such as release timing, launch angle, elbow angle, and upper-arm elevation. These are good for comparing your own reps from the same setup. They are not calibrated 3D biomechanics.
 
+### ball flight
+
+With a calibrated court, a jump shot or floater also gets the ball's flight in feet: its height at release, the top of the arc, launch and entry angles, release speed, flight time, and how far short of or past the rim's centre it came down through rim height. `app/ball_flight.py`.
+
+One camera does not see depth, so the flight is taken to lie in the vertical plane from the shooter's spot on the floor to the rim. Each ball detection is then one point in that plane, where its camera ray cuts it, and the points are fitted with a straight line along the floor and a parabola in height. The fit starts from the first third of a second after release and grows detection by detection, stopping when two in a row fall more than 0.6 ft off the path (the rim, the backboard, a hand), and is cut back to before the ball's centre comes within a ball's radius of rim height.
+
+What this cannot give is how far left or right of the rim the ball passed: that is the direction the plane takes away. A shot that misses to the side reads as on line.
+
+A free fit in three dimensions, with gravity fixing the depth, was tried first and is not used. On broadcast footage, moving a whole path one foot nearer the camera changes its fit by about half a pixel, and the fit put a made three-pointer 10 ft beside the rim while following the ball to within 2 px.
+
+**Heights are calibrated on the rim.** The camera recovered from a floor homography reads heights low: over the frames of a clip it puts the rim, which is 10 ft up, at a median 9.75 ft. Each clip's heights are scaled until the detected rim reads 10 ft. The parabola's curvature is not fixed to gravity, so it is a check: before the scaling it came out 4% low, and made shots read 0.4 ft short, which is what heights read 4% low would do to both.
+
+A flight is reported only when the camera's line of sight is at least 20° off the plane of the shot, the fitted curvature is between 24 and 40 ft/s², the ball was followed for at least 0.45 s, and the last detection used is within 0.35 s of the rim. Otherwise the shot's evidence says which of these failed.
+
+Checked against the hand labels, with nothing in the method tuned on the holdouts:
+
+| | development set | three holdouts |
+|---|---|---|
+| labelled shots / found by game mode | 323 / 292 | 233 / 190 |
+| flight attempted (jump shots and floaters with a shooter's spot) | 127 | 78 |
+| flight reported | 68 | 44 |
+| fitted gravity, median (middle half), true 32.2 ft/s² | 31.7 (30.7–32.8) | 31.9 (31.1–32.6) |
+| made shots: median short (−) or long (+) | −0.1 ft (25 shots) | +0.3 ft (14 shots) |
+| made shots within 0.75 ft of the rim's centre | 92% | 79% |
+| missed shots within 0.75 ft | 51% (43 shots) | 57% (30 shots) |
+
+A made shot passes within about 0.4 ft of the rim's centre unless it rattles in, so the spread on makes, about half a foot, is mostly measurement error. That is the resolution of the short/long reading: it tells a shot a foot short from one a foot long, not a make from a rim-out. Half of the misses read within 0.75 ft because they missed to the side or bounced out. The reading is not used to call makes.
+
+Not checked: release height, arc height and angles have no ground truth here. They rest on the same fit and scale as the short/long reading. All clips checked are NBA broadcasts with automatic calibration; a fixed camera or a hand-marked court has not been measured.
+
