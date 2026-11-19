@@ -33,6 +33,7 @@ from app.scoring import RimInput, _rim_at, analyze_shots, bridge_rim_gaps, class
 from app.outcome_model import call_outcomes, clip_context, outcome_features as outcome_features_of
 from app.shot_verifier import kept_shots, shot_features
 from app.shots import find_attempts, hand_contacts, type_by_distance
+from app.reid import body_look, reidentify
 from app.tracking import BallHandlerTracker, HandlerDecision, PoseTracker, jersey_descriptor, stitch_tracks
 from app.rim import box_iou, detect_fixed_rim, fixed_hoop_candidates, track_detected_rims, track_marked_rim, xywh
 from app.vision import COURT_PROFILES, CutDetector, camera_profile, regions, validate_court
@@ -44,7 +45,7 @@ from app.pose import EXPORT_SHAPES, CoreMLPose, TorchPose, export_path
 from app.form_match import match as match_players
 from app.form_signature import shot_signatures
 from app.possession import decode_handlers
-from app.trajectory import floor_trajectories, trajectories_json
+from app.trajectory import floor_trajectories, measure, trajectories_json
 
 ROOT = Path(__file__).resolve().parents[1]
 POSE_MODEL = ROOT / "models" / "pose_landmarker_lite.task"
@@ -701,18 +702,51 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
     handler_method = os.environ.get("BALLFORM_HANDLER", "smoothed")
     if handler_method not in {"smoothed", "online"}:
         raise ValueError("BALLFORM_HANDLER must be 'smoothed' or 'online'.")
+    court_map = None
+    if calibration is not None:
+        # Before identities: where a player stands on the floor says whether a player found
+        # again could be one who was lost.
+        report(.9, "Following the calibrated court through camera motion")
+        court_started = time.perf_counter()
+        court_map = _cached_court_map(court_map_cache) if court_map_cache else None
+        if court_map is None:
+            court_map = build_court_map(input_path, calibration, anchor_frame(court_landmarks, fps, total),
+                                        player_frames, cut_frames, width, height, total,
+                                        fixed=profile in COURT_PROFILES)
+            if court_map_cache:
+                _save_court_map(court_map, court_map_cache)
+        court_seconds = time.perf_counter() - court_started
     stitched: dict[int, int] = {}
+    identities = {"split": 0, "rejoined": 0}
     if game_mode:
         edges = [0, *cut_frames, frame_no + 1]
         segments = [[f for f in player_frames if start <= f["frame"] < end] for start, end in zip(edges, edges[1:])]
-        # Rejoin fragments of the same player before anything reads identities
-        # (handler decoding, game analysis, review labels). Identities reset at cuts.
+        tracked_as = {id(pose): pose.track_id for f in player_frames for pose in f["players"]}
+        next_id = max((track for track in tracked_as.values() if track is not None), default=0) + 1
+
+        def floor(pose):
+            found = measure(pose, pose.frame, pose.time_s, court_map)
+            return None if found is None else (float(found.court[0]), float(found.court[1]))
+
+        # Repair identities before anything reads them (handler decoding, game analysis,
+        # review labels): rejoin fragments a moment apart (app/tracking.py), then split
+        # tracks that changed player and find lost players again (app/reid.py).
+        # Identities reset at cuts.
         for segment in segments:
             stitched.update(stitch_tracks(segment, width / height, analyzed_fps))
+            if os.environ.get("BALLFORM_REID", "1") == "0":     # for comparing with and without
+                continue
+            repaired = reidentify(segment, fps, next_id, floor if court_map is not None else None)
+            next_id = repaired["next_id"]
+            identities["split"] += repaired["split"]
+            identities["rejoined"] += len(repaired["joined"])
         for frame_data in player_frames:
             online = frame_data["handler"]
-            if online is not None and online.track_id in stitched:
-                online = HandlerDecision(stitched[online.track_id], online.source)
+            if online is not None:
+                now = {tracked_as[id(pose)]: pose.track_id for pose in frame_data["players"]}
+                track = now.get(online.track_id, stitched.get(online.track_id, online.track_id))
+                if track != online.track_id:
+                    online = HandlerDecision(track, online.source)
             frame_data["handler_online"] = frame_data["handler"] = online
         if handler_method == "smoothed":
             for segment in segments:
@@ -798,17 +832,8 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
             shot.cues = []
         game_summary = analyze_game_shots(shots, player_frames, observed_balls, fps, width / height,
                                           min_torso=10 / height)
-    court_map = None
-    if calibration is not None:
-        report(.9, "Following the calibrated court through camera motion")
+    if court_map is not None:
         court_started = time.perf_counter()
-        court_map = _cached_court_map(court_map_cache) if court_map_cache else None
-        if court_map is None:
-            court_map = build_court_map(input_path, calibration, anchor_frame(court_landmarks, fps, total),
-                                        player_frames, cut_frames, width, height, total,
-                                        fixed=profile in COURT_PROFILES)
-            if court_map_cache:
-                _save_court_map(court_map, court_map_cache)
         add_court_metrics(shots, player_frames, observed_balls, court_map, game_summary)
         if type_by_distance(shots, player_frames, court_map) and game_summary is not None:
             # A shot retyped as a finish at the rim is scored (contest only) and measured
@@ -822,11 +847,12 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
             trajectories = floor_trajectories(player_frames, court_map, cut_frames)
             (output_dir / "court.json").write_text(json.dumps({**court_json(court_map),
                                                                "trajectories": trajectories_json(trajectories)}))
-        court_seconds = time.perf_counter() - court_started
+        court_seconds += time.perf_counter() - court_started
     view, view_confidence = classify_view(poses, aspect_ratio=width / height)
     if game_mode:
         view, view_confidence = profile, 0.0  # User-selected profile, not inferred calibration.
     return {"observed_balls": observed_balls, "handler_method": handler_method, "stitched": stitched,
+            "identities": identities,
             "detected_rims": detected_rims, "rim_stats": rim_stats, "scoring_rim": scoring_rim,
             "rim_source": rim_source, "shots": shots, "game_summary": game_summary, "court_map": court_map,
             "view": view, "view_confidence": view_confidence, "court_seconds": court_seconds,
@@ -1026,8 +1052,10 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                     rims=hoops)
                 ball_candidates[frame_no] = court_vision.ball_candidates
                 raw_people_counts.append(court_vision.raw_people)
+                lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB) if players else None
                 for pose in players:
                     pose.appearance = jersey_descriptor(frame, pose)
+                    pose.look = body_look(lab, pose)
                 pose_tracker.update(players)
             else:
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -1172,6 +1200,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                                                        for f in player_frames),
                         "handler_method": handler_method if game_mode else None,
                         "tracks_stitched": len(stitched) if game_mode else None,
+                        "tracks_split": scored["identities"]["split"] if game_mode else None,
+                        "tracks_rejoined": scored["identities"]["rejoined"] if game_mode else None,
                         "handler_differs_from_online_frames": sum(
                             (f["handler"].track_id if f["handler"] else None)
                             != (f["handler_online"].track_id if f["handler_online"] else None)

@@ -85,6 +85,7 @@ Tips for a good clip: keep the shooter, ball and rim visible, shoot at 60 fps an
 Deeper write-ups, with the measurements behind them:
 
 - [Game mode](docs/game-mode.md): the shot-space score, shot-type rules, ball flight, validation
+- [Player identities](docs/player-identity.md): splitting tracks that changed player, finding lost players again
 - [Court calibration](docs/court-calibration.md): homography fit, auto-detect, whole-clip calibration, floor trajectories, court map, accuracy checks
 - [Performance](docs/performance.md): model backends, pipelining, review video encoding, timings
 - [Cameras and clips](docs/cameras-and-clips.md): profiles, rim detection, make classifier
@@ -109,6 +110,7 @@ Camera movement changes apparent distances. Jerseys can look alike. Players over
 | `app/camera_tilt.py` | camera roll from upright edges in the scene, to level the free-throw measurements |
 | `scripts/formdb/build.py` | builds the player templates from broadcast free throws |
 | `app/tracking.py` | multi-player IDs and jersey descriptors |
+| `app/reid.py` | identities repaired after tracking: arm, leg and shoe colour, uniform changes, lost players found again |
 | `app/vision.py` | wide-view detection, crops, court filtering, cuts |
 | `app/main.py` | local upload/job API |
 

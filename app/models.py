@@ -22,6 +22,8 @@ class PoseFrame:
     appearance: tuple[float, float, float] | None = None
     # Normalized pose-model person box; its bottom centre stands in for hidden feet.
     box: tuple[float, float, float, float] | None = None
+    # Colour of each body region (app/reid.body_look); None where a region is not seen.
+    look: tuple[float | None, ...] | None = None
 
 
 @dataclass
