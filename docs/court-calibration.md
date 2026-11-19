@@ -84,7 +84,7 @@ To redo it: `uv run python scripts/auto_court_landmarks.py` (one to two CPU minu
 
 ## court map
 
-With a calibrated court, the results page shows a top-down half court beside the review video. Each tracked player is a dot at their smoothed floor position (the trajectories above) at the video's current time, labelled with the same P number as in the video and filled with the jersey colour sampled from the footage, with the path of the last 1.5 s behind it. During a shot the shooter has an orange ring and the selected defender a dashed dark one. The map is turned in quarter turns so the side of the court nearest the camera is at the bottom, as in the video.
+With a calibrated court, the results page shows a top-down half court beside the review video. Each tracked player is a dot at their smoothed floor position (the trajectories above) at the video's current time, labelled with the same P number as in the video and filled with its team's jersey colour, with the path of the last 1.5 s behind it. During a shot the shooter has an orange ring and the selected defender a dashed dark one. Teams are found by splitting the tracks' median jersey colours into two groups, starting from the two most different tracks; a track further from both uniforms than 0.4 of the distance between them (a referee, a coach) is drawn grey, and when the two uniforms are too alike to split, each dot keeps its own jersey colour. The map is turned in quarter turns so the side of the court nearest the camera is at the bottom, as in the video.
 
 The map adds no measurement of its own: `app/court_map.py` reads `court.json`, `observations.json` and `result.json` from the job and serves them at `/api/jobs/<id>/court-map`. Its errors are those of the tracking and the calibration:
 

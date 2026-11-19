@@ -68,6 +68,16 @@ Feedback lists the largest differences from the chosen player in units of shot-t
 
 The results panel plays your median skeleton and the chosen player's through the release, side by side or overlaid on the same feet. Skeletons are drawn relative to the feet in each frame, so a panning or shaking camera does not slide the body; the match adds a note when the feet moved more than 0.3 torso lengths in the frame before a release. Above the review video, "Draw the player's pose over my video" draws that player's skeleton on your footage at each free throw: following your feet frame by frame, scaled to your torso length, facing your way, turned by your camera's tilt. The player's limbs are in his proportions, not yours, so joints line up only where the two forms and builds agree.
 
+## camera angle: what was tried
+
+The same free throw measures differently from different camera positions, and three ways of removing that were tested on the template data. None helped, so none is in the app.
+
+- **A virtual side view from 3D pose.** MediaPipe also gives each joint in three dimensions. Every template free throw was re-read with those, turned so the shooter's hips (or shoulders) face square to a virtual side camera, and measured again. For the players filmed from both sides, the two sides should then agree. They agree worse: their measurements are 1.7 between-player standard deviations apart (1.6 using the shoulders) against 1.25 in the plain image. The 3D pose puts the body's direction 30 to 50° apart between the two sides for the same stance.
+- **A fixed offset between the two sides.** For the six players with at least two free throws on each side, the near-side minus far-side difference varies from player to player by more than players differ from each other: the elbow bend at the set point reads 9 to 42° more folded from the near side. The far arm is hidden behind the head and body at the set point, so part of what is measured there is the pose model's guess.
+- **Adjusting for how the body sits to the camera.** Each measurement was regressed, within players, on how far apart and how offset the shoulders, hips and ankles appear before the lift, and the fitted part removed. Leaving out whole videos, identification went from 91 of 133 to between 86 and 89.
+
+So the two sides stay separate, a clip is compared only with templates from its own side, and the difference between a broadcast camera and a phone remains unmeasured.
+
 ## limits
 
 - The templates are broadcast footage: an elevated camera 20 to 30 degrees off a true side view. A phone at chest height directly side-on sees slightly different angles. This offset has not been measured.

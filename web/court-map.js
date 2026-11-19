@@ -35,8 +35,8 @@ window.courtMap = (() => {
     build(court);
     q('#courtMap').classList.remove('hidden');
     q('#reviewRow').classList.add('with-map');
-    q('#courtMapNote').textContent = `Feet on the calibrated floor, smoothed over time, turned to face the way the camera does. Dots take the jersey colour seen `
-      + `in the video. The floor mapping held on ${data.mapped_frames} of ${data.frames} frames; a player is not drawn `
+    q('#courtMapNote').textContent = `Feet on the calibrated floor, smoothed over time, turned to face the way the camera does. ${data.teams?.length === 2 ? 'Dots take their team\'s jersey colour; grey is someone in neither uniform, such as a referee.' : 'Dots take the jersey colour seen in the video.'}`
+      + ` The floor mapping held on ${data.mapped_frames} of ${data.frames} frames; a player is not drawn `
       + `where it did not, where the feet were not tracked, or beyond half court.`;
     lastTime = -1;
   }
@@ -67,9 +67,11 @@ window.courtMap = (() => {
     const trails = el('g', {class: 'map-trails'}, svg), dots = el('g', {}, svg);
     players = data.tracks.map(track => {
       const group = el('g', {class: 'map-player'}, dots);
-      const trail = el('polyline', {class: 'map-trail', stroke: track.colour || '#777'}, trails);
+      // Team colour where the jerseys split into two teams; otherwise the track's own jersey colour, or grey.
+      const colour = track.team != null && data.teams?.length === 2 ? data.teams[track.team] : data.teams?.length === 2 ? '#9a9a9a' : track.colour || '#9a9a9a';
+      const trail = el('polyline', {class: 'map-trail', stroke: colour}, trails);
       const ring = el('circle', {r: 17, class: 'map-ring'}, group);
-      el('circle', {r: 10, class: 'map-dot', fill: track.colour || '#777'}, group);
+      el('circle', {r: 10, class: `map-dot${track.team == null && data.teams?.length === 2 ? ' other' : ''}`, fill: colour}, group);
       const label = el('text', {class: 'map-label', x: 14, y: -12}, group);
       label.textContent = `P${track.id}`;
       return {track, group, trail, ring, court};

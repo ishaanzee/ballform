@@ -15,6 +15,9 @@ import cv2
 import numpy as np
 
 CACHE = "court_map.json"
+MIN_COLOUR_FRAMES = 10     # sightings of a track's jersey before its colour counts
+MIN_TEAM_SEPARATION = 0.08  # Lab distance (0-1 scale) between two uniforms that can be told apart
+OTHER_SHARE = 0.4           # further than this share of that distance from both uniforms: not a player of either
 
 
 def _hex(lab: np.ndarray) -> str:
@@ -24,14 +27,45 @@ def _hex(lab: np.ndarray) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
-def jersey_colours(observations: dict) -> dict[int, str]:
-    """Median jersey colour of each track over the frames it was seen in."""
+def jersey_colours(observations: dict) -> dict[int, np.ndarray]:
+    """Median jersey colour (Lab, 0-1) of each track over the frames it was seen in."""
     seen: dict[int, list] = defaultdict(list)
     for frame in observations.get("players", []):
         for player in frame.get("players", []):
             if player.get("track_id") is not None and player.get("appearance"):
                 seen[player["track_id"]].append(player["appearance"])
-    return {track: _hex(np.median(np.asarray(colours, dtype=float), axis=0)) for track, colours in seen.items()}
+    return {track: np.median(np.asarray(colours, dtype=float), axis=0) for track, colours in seen.items()
+            if len(colours) >= MIN_COLOUR_FRAMES}
+
+
+def teams(colours: dict[int, np.ndarray]) -> tuple[dict[int, int], list[np.ndarray]]:
+    """Split tracks into two teams by jersey colour: two-means from the two most different
+    tracks. A track far from both uniforms (a referee, a coach) is left out. Returns
+    ({track: 0 or 1}, the two uniform colours), or nothing when there are too few tracks
+    or the two colours are too alike to tell apart."""
+    ids = sorted(colours)
+    if len(ids) < 4:
+        return {}, []
+    points = np.asarray([colours[i] for i in ids])
+    gaps = np.linalg.norm(points[:, None] - points[None], axis=2)
+    first, second = np.unravel_index(np.argmax(gaps), gaps.shape)
+    centres = points[[first, second]].copy()
+    for _ in range(10):
+        nearest = np.argmin(np.linalg.norm(points[:, None] - centres[None], axis=2), axis=1)
+        if len(set(nearest)) < 2:
+            return {}, []
+        centres = np.asarray([points[nearest == k].mean(axis=0) for k in (0, 1)])
+    for _ in range(2):   # the uniforms again, from the tracks that wear them
+        apart = float(np.linalg.norm(centres[0] - centres[1]))
+        if apart < MIN_TEAM_SEPARATION:
+            return {}, []
+        distance = np.linalg.norm(points[:, None] - centres[None], axis=2)
+        wearing = distance.min(axis=1) <= OTHER_SHARE * apart
+        nearest = np.argmin(distance, axis=1)
+        if any(not (wearing & (nearest == k)).any() for k in (0, 1)):
+            return {}, []
+        centres = np.asarray([points[wearing & (nearest == k)].mean(axis=0) for k in (0, 1)])
+    return {track: int(k) for track, k, worn in zip(ids, nearest, wearing) if worn}, [centres[0], centres[1]]
 
 
 def toward_camera(court: dict, width: float, height: float) -> list[float] | None:
@@ -55,7 +89,9 @@ def build(court: dict, observations: dict, result: dict) -> dict:
     """The court-map payload: per track its frames and x, y in court feet (x across the court
     from the lane's centre line, y from the baseline), and per shot who shot and who defended."""
     colours = jersey_colours(observations)
-    tracks = [{"id": t["track_id"], "colour": colours.get(t["track_id"]), "frames": t["frames"], "x": t["x"], "y": t["y"]}
+    team_of, uniforms = teams(colours)
+    tracks = [{"id": t["track_id"], "colour": _hex(colours[t["track_id"]]) if t["track_id"] in colours else None,
+               "team": team_of.get(t["track_id"]), "frames": t["frames"], "x": t["x"], "y": t["y"]}
               for t in court.get("trajectories", {}).get("tracks", []) if t["frames"]]
     shots = []
     for shot in result.get("shots", []):
@@ -68,7 +104,7 @@ def build(court: dict, observations: dict, result: dict) -> dict:
             "fps": observations.get("fps") or (result.get("video") or {}).get("fps") or 30.0,
             "toward_camera": toward_camera(court, observations.get("width") or 1920, observations.get("height") or 1080),
             "frames": len(frames), "mapped_frames": sum(1 for f in frames if f.get("reliable")),
-            "tracks": tracks, "shots": shots}
+            "teams": [_hex(colour) for colour in uniforms], "tracks": tracks, "shots": shots}
 
 
 def load(job_dir: Path) -> dict | None:
