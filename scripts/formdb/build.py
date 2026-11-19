@@ -294,24 +294,32 @@ def build(min_reps: int) -> int:
         for name, feature in view["features"].items():
             print(f"  {name:<20} weight {feature['weight']:.2f}  between players {feature['scale']:.3f}  "
                   f"within a player {feature['within']:.3f}")
-        # Identification check: each rep, left out of its own player's template, should match that player.
+        # Identification check: a free throw left out of its own player's template should match that
+        # player. Leaving out one at a time keeps his other free throws from the same video, and so
+        # the same arena and camera, in the template; leaving out the whole video does not.
         names = {p["name"] for p in view["players"]}
-        hits = top3 = total = 0
-        for player in players:
-            for i, rep in enumerate(player["reps"]):
-                if rep["arm_side"] != side or player["name"] not in names:
-                    continue
+        mine = lambda p: [r for r in p["reps"] if r["arm_side"] == side]  # noqa: E731
+        for label, folds in (
+                ("leave-one-rep-out", [(p, [r]) for p in players if p["name"] in names for r in mine(p)]),
+                ("leave-one-video-out", [(p, [r for r in mine(p) if r.get("source") == source]) for p in players
+                                         if p["name"] in names for source in sorted({r.get("source") for r in mine(p)})])):
+            hits = top3 = total = 0
+            for player, held in folds:
+                if len(held) == len(mine(player)):
+                    continue   # nothing of his left to match against
                 # The same players as the templates, so a player at the minimum stays a candidate.
-                others = [{**p, "reps": [r for j, r in enumerate(p["reps"]) if p is not player or j != i]}
+                others = [{**p, "reps": [r for r in p["reps"] if p is not player or not any(r is h for h in held)]}
                           for p in players if p["name"] in names]
-                result = form_match.match([rep], form_match.build_db(others, 1))
-                ranked = [m["name"] for m in result["matches"]] if result else []
-                total += 1
-                hits += ranked[:1] == [player["name"]]
-                top3 += player["name"] in ranked[:3]
-        if total:
-            print(f"  leave-one-rep-out identification: top-1 {hits}/{total}, top-3 {top3}/{total} "
-                  f"(chance top-1 {total / len(names):.0f}/{total})")
+                db_without = form_match.build_db(others, 1)
+                for rep in held:
+                    result = form_match.match([rep], db_without)
+                    ranked = [m["name"] for m in result["matches"]] if result else []
+                    total += 1
+                    hits += ranked[:1] == [player["name"]]
+                    top3 += player["name"] in ranked[:3]
+            if total:
+                print(f"  {label} identification: top-1 {hits}/{total}, top-3 {top3}/{total} "
+                      f"(chance top-1 {total / len(names):.0f}/{total})")
     return 0
 
 

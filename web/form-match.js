@@ -115,6 +115,7 @@
     const rows = (m.features || []).map(f => `<tr><th scope="row">${esc(f.label)}</th><td>${value(f.yours, f.unit)}</td><td>${value(f.theirs, f.unit)}</td><td>${Math.round(f.weight * 100)}%</td></tr>`).join('');
     document.querySelector('#matchDetail').innerHTML =
       `<h4 class="section-label">To look more like ${esc(m.name)}</h4>` +
+      (m.first_share == null ? '' : `<p class="report-note match-share">${esc(m.name)} comes out closest in ${Math.round(m.first_share * 100)}% of redraws of your free throws within normal shot-to-shot variation.</p>`) +
       (notes ? `<ol class="match-notes">${notes}</ol>` : `<p class="cue">Nothing measured here is outside ${esc(m.name)}'s own shot-to-shot variation.</p>`) +
       `<details><summary>All measurements</summary><table class="match-table"><thead><tr><th scope="col">Measurement</th><th scope="col">You</th><th scope="col">${esc(m.name)}</th><th scope="col">Weight</th></tr></thead><tbody>${rows}</tbody></table><p class="report-note">Weight is how much of a measurement's variation is between players rather than between one player's own free throws. Based on ${m.reps} of ${esc(m.name)}'s free throws.</p></details>`;
     document.querySelectorAll('#matchList button').forEach((b, i) => b.setAttribute('aria-pressed', String(i === chosen)));
@@ -137,7 +138,7 @@
       ? `<p class="cue">Least repeatable from shot to shot: ${steadier.map(c => `${esc(c.label.toLowerCase())} (varies ${value(c.yours, c.unit)}, players ${value(c.players, c.unit)})`).join('; ')}.</p>`
       : '<p class="cue">Your free throws repeat about as closely as the players\' do on every measurement.</p>';
     root.innerHTML = `<h3>Player match</h3>
-      <p class="report-note">Closest free-throw forms among ${match.matches.length} players, from your ${match.reps} free throw${match.reps === 1 ? '' : 's'} in this clip. Similarity is 0–100 on measured set point, release, timing and legs; it is resemblance, not quality.</p>
+      <p class="report-note">Closest free-throw forms among ${match.matches.length} players, from your ${match.reps} free throw${match.reps === 1 ? '' : 's'} in this clip. Similarity is 0–100 on measured set point, release, timing and legs: 100 is identical, and two typical players score about 37 against each other. It is resemblance, not quality.</p>
       ${notes}
       <div class="match-grid"><ol id="matchList" class="match-list">${list}</ol>
       <div class="match-stage"><canvas id="matchCanvas" width="560" height="380" role="img" aria-label="Your skeleton and the player's skeleton through the release"></canvas>

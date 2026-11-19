@@ -122,7 +122,7 @@ def test_match_ranks_the_closest_player_first_and_says_what_differs():
     assert len(result["matches"][0]["skeleton"]) == len(SKELETON_TIMES)
     assert len(result["skeleton"]["yours"]) == len(SKELETON_TIMES)
     assert "feedback" not in match(mine, db, detail=1)["matches"][1]
-    notes = feedback(median_features(mine), db["views"]["near"]["players"][0], db["views"]["near"]["features"], limit=len(FEATURES))
+    notes = feedback(median_features(mine), db["views"]["near"]["players"][0], db["views"]["near"], limit=len(FEATURES))
     note = next(n for n in notes if n["feature"] == "set_elbow_deg")
     assert note["text"].startswith("Fold your shooting arm more at the set point")
     assert "yours is 100°, Folded's is 6" in note["text"]
@@ -197,3 +197,37 @@ def test_camera_tilt_is_undone_in_the_measurements():
     # The feet stay where they are in the footage, and the overlay is told the tilt.
     assert corrected["placement"]["track"] == as_filmed["placement"]["track"]
     assert corrected["placement"]["tilt_deg"] == 4.0 and level["placement"]["tilt_deg"] == 0.0
+
+
+def test_a_template_from_few_free_throws_is_pulled_toward_the_average_player():
+    many = {"name": "Many", "hand": "right",
+            "reps": [shot_signatures(shooter(set_elbow=60 + d, release_elbow=176 - d))[0] for d in (-6, -4, -2, 0, 2, 4, 6, 3, -3)]}
+    few = {"name": "Few", "hand": "right",
+           "reps": [shot_signatures(shooter(set_elbow=105 + d, release_elbow=166))[0] for d in (-6, 0, 6)]}
+    view = build_db([many, few])["views"]["near"]
+    average = sum(p["features"]["set_elbow_deg"] for p in view["players"]) / 2
+    pulled = {p["name"]: (p["template"]["set_elbow_deg"] - average) / (p["features"]["set_elbow_deg"] - average)
+              for p in view["players"]}
+    assert 0 < pulled["Few"] < pulled["Many"] < 1
+    # The measured median is what feedback quotes, not the pulled template.
+    mine = [shot_signatures(shooter(set_elbow=85, release_elbow=168))[0]]
+    notes = feedback(median_features(mine), view["players"][1], view, limit=len(FEATURES))
+    quoted = next(n for n in notes if n["feature"] == "set_elbow_deg")["theirs"]
+    assert quoted == pytest.approx(view["players"][1]["features"]["set_elbow_deg"], abs=1e-3)
+
+
+def test_match_says_how_settled_the_closest_player_is():
+    db = build_db([_player("Folded", 60, 176), _player("Open", 110, 160)])
+    clear = match([shot_signatures(shooter(set_elbow=108, release_elbow=161))[0] for _ in range(3)], db)
+    assert clear["matches"][0]["name"] == "Open" and clear["matches"][0]["first_share"] > 0.95
+    assert not any("not settled" in note for note in clear["notes"])
+    assert sum(m["first_share"] for m in clear["matches"]) == pytest.approx(1.0, abs=0.01)
+    # 100 is identical, and the two players score about 37 against each other.
+    assert clear["matches"][0]["similarity"] > 90 > 45 > clear["matches"][1]["similarity"]
+    # Three players evenly spaced, and a shooter on one of them: one free throw's variation reaches the next.
+    crowd = build_db([{"name": name, "hand": "right",
+                       "reps": [shot_signatures(shooter(set_elbow=centre + d))[0] for d in (-9, -3, 3, 9)]}
+                      for name, centre in (("A", 70), ("B", 74), ("C", 78))])
+    unsure = match([shot_signatures(shooter(set_elbow=76))[0]], crowd)
+    assert unsure["matches"][0]["first_share"] < 0.9
+    assert sorted(m["first_share"] for m in unsure["matches"])[-2] > 0.05

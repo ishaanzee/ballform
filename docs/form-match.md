@@ -45,11 +45,24 @@ A player needs three checked free throws on a side to get a template. Many playe
 
 ## matching
 
-Each measurement is weighted by the share of its variance that lies between players rather than between one player's own free throws. On the far-arm side, knee bend (0.88), forward lean (0.81), set point distance in front of the face (0.76) and knee timing (0.73) separate players best; elbow extension at release (0.44) varies more within a player than between players and counts least. The distance to a player is the weighted root-mean-square difference in between-player standard deviations, and similarity is `100 · exp(−distance² / 2)`.
+The model is that one free throw is a player's own form plus shot-to-shot variation, and that the variation has the same covariance for every player. It is pooled over all players, since nobody has enough free throws to estimate his own, and its correlations are shrunk halfway toward zero. The distance to a player is the difference from his template in units of that variation (a Mahalanobis distance, as a root mean square over the measurements). A measurement that wanders from shot to shot counts little, and two that move together, such as set point height and the time from set point to release (correlation −0.6 before shrinking), are not counted twice.
 
-As a check, each template free throw is left out of its own player's template and matched against all players. On the far-arm side the right player comes first for 112 of 156 free throws and in the first three for 133, where chance is 6; on the near-arm side, with four players, 12 of 15.
+Two allowances are made for templates built from few free throws:
 
-Feedback lists the largest weighted differences from the chosen player, leaving out any difference inside that player's own shot-to-shot spread or below 5°, 0.1 torso lengths or 0.08 s.
+- Each template value is pulled toward the average player by the share of it that is sampling noise. With three free throws, Austin Reaves' knee bend of 110.8° becomes 111.4°; with fourteen, Cade Cunningham's moves by 0.04°.
+- The distance to a template is widened by the noise left in it, a factor of √(1 + 1/n) per measurement for a template of n free throws.
+
+Similarity is `100 · exp(−(distance / typical)²)`, where typical is the median distance between two players' templates. 100 is identical, and two typical players score 37 against each other. A player's own free throw scores about 68 against his template, so the scale is narrow: players differ by only about 1.6 times their own shot-to-shot variation.
+
+How settled the closest player is: the shooter's measurements are redrawn 400 times within the shot-to-shot variation of the number of free throws in the clip, and each player's share of first places is reported. When no player is first in half the redraws, the results say so.
+
+As a check, each template free throw is matched against templates built without it. Leaving out one free throw at a time, the right player comes first for 127 of 156 on the far-arm side and is in the first three for 141, where chance is 6. That flatters the method, because a player's other free throws from the same video, and so the same arena and camera, stay in his template. Leaving out the whole video, for the players who have more than one, the right player comes first for 93 of 133 and is in the first three for 113, where chance is 5. On the near-arm side, with four players, both checks give 14 of 15.
+
+The earlier matcher weighted each measurement on its own by the share of its variance that lies between players, with templates taken as exact. On the same checks it scored 112 of 156 and 81 of 133.
+
+The share of a measurement's variance that lies between players is still shown as its weight in the results table. On the far-arm side knee bend (0.88), forward lean (0.81), set point distance in front of the face (0.76) and knee timing (0.73) separate players best; follow-through hold (0.43) and elbow extension at release (0.44) least.
+
+Feedback lists the largest differences from the chosen player in units of shot-to-shot variation, leaving out any difference inside that player's own shot-to-shot spread or below 5°, 0.1 torso lengths or 0.08 s. It quotes the player's measured median, not the template pulled toward the average.
 
 ## comparing poses
 
