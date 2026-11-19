@@ -172,7 +172,7 @@ One camera does not see depth, so the flight is taken to lie in the vertical pla
 
 What this cannot give is how far left or right of the rim the ball passed: that is the direction the plane takes away. A shot that misses to the side reads as on line.
 
-A free fit in three dimensions, with gravity fixing the depth, was tried first and is not used. On broadcast footage, moving a whole path one foot nearer the camera changes its fit by about half a pixel, and the fit put a made three-pointer 10 ft beside the rim while following the ball to within 2 px.
+A free fit in three dimensions, with gravity fixing the depth, was tried first and is not used. On broadcast footage, moving a whole path one foot nearer the camera changes its fit by about half a pixel, and the fit put a made three-pointer 10 to 20 ft beside the rim, depending on how many detections it used, while following the ball to within 2 px.
 
 **Heights are calibrated on the rim.** The camera recovered from a floor homography reads heights low: over the frames of a clip it puts the rim, which is 10 ft up, at a median 9.75 ft. Each clip's heights are scaled until the detected rim reads 10 ft. The parabola's curvature is not fixed to gravity, so it is a check: before the scaling it came out 4% low, and made shots read 0.4 ft short, which is what heights read 4% low would do to both.
 
