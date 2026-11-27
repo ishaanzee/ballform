@@ -91,6 +91,119 @@ scorebug 38 s, match 46 s (cut scan; cached after), cut 10 s per clip, cuts 2 s,
 - Staging rows go to `eval/staging/<split>/<event_or_video_id>.csv` (`eval/staging/` is gitignored).
 - Label from the frames before Ballform has seen the clip. Do not run Ballform on your clips.
 
+## weak labels at scale (`weak.py`)
+
+Machine labels for training and for large evaluations: no one looks at a frame. Never put them in
+`eval/*.csv`, and never use them as a blind test: the hand-labeled holdouts stay the reference.
+
+```bash
+W="uv run --inexact --with pyobjc-framework-Vision --with pyobjc-framework-Quartz python scripts/labeling/weak.py"
+$W games 2026-01-07 2026-01-21     # ESPN events on those dates: ok / excluded / done
+$W run 401810026 401810376         # one game after another; safe to stop and rerun
+$W collect                         # eval/staging/weak/weak.csv, and what each filter dropped
+$W analyze --balanced              # Ballform on the clips, one process, into eval/runs-weak/
+$W score                           # Ballform against the weak labels, with 95% intervals
+$W validate-clips                  # the timing rules on the hand-labeled dev clips
+uv run --inexact python scripts/train_outcome_model.py --weak eval/staging/weak/weak.csv --out /tmp/candidate.json
+```
+
+The last line retrains the make/miss model with the analyzed `high` and `medium` weak shots as extra
+games. Write it to a scratch file and replace `app/outcome_model.json` only if dev (replay) and
+every blind holdout (`--summary-only`) are at least as good.
+
+What `run` does for one ESPN event, with everything under `eval/staging/weak/` (gitignored):
+
+1. Refuses a game that is in any `eval/*.csv`, claimed under `eval/staging/claims/` or staged in
+   `eval/staging/holdout4/` (by ESPN id, by `AAA@BBB date` and by YouTube id; read again as each game
+   starts, in this checkout and in the main one when run from a worktree).
+2. Play-by-play, the NBA channel's upload and the 1 s scorebug timeline, as in the procedure above.
+   A 50-minute playoff "EXTENDED" upload is taken last: it is the same 17 minutes of play followed
+   by press conferences.
+3. Keeps a field-goal attempt when the play has footage, the bug's score there is ESPN's, and no
+   other attempt is within 5 s of game clock. A game where the bug's score fits ESPN on under 80% of
+   the plays with footage is dropped whole (after one more read across the frame's full width, for
+   ESPN's and ABC's wide bug).
+4. Times the release from the shot-clock reset nearest the moment the bug shows ESPN's clock
+   (4.5 s before to 3.5 s after), read every 0.1 s inside the second the 1 s timeline puts it in:
+   release = reset - `OFFSETS[type]` (made, missed). A blocked shot, or one with no reset to read, is
+   timed from the bug's game clock instead and marked `low`.
+5. Cuts a 7 s clip with the release 4 s in and no camera cut (shorter when a cut is near, never under
+   2 s before the release and 2.5 s after), as `eval/staging/weak/jobs/<job>/`, and checks the
+   finished clip for cuts. The job id is a hash of the event and play, so a rerun makes the same job.
+6. Writes `rows/<event>.csv` and `games/<event>/status.json` (counts per drop reason), then deletes
+   the video.
+
+Columns: the nine of `eval/labels.csv`, then `game_id`, `play_id` (ESPN sequence number), `period`,
+`clock`, `blocked`, `timing_source` (`shot_clock_reset` or `game_clock`), `confidence`, `video_id`,
+`clip_start_s`, `duration_s`, `release_source_s`, `reset_s`, `clock_ref_s`, `espn_type`.
+`confidence` is about the release time only: `high` is one reset in the window and, for a make, the
+bug's score going up after it; `medium` is a reset with another one nearby or a make whose score
+change was not seen; `low` is game-clock timing. The release is recomputed from `reset_s` (or
+`clock_ref_s`) every time the rows are read, so refitting `OFFSETS` reaches rows whose video is gone.
+`ballform-eval --labels eval/staging/weak/weak.csv --jobs eval/staging/weak/jobs` reads the file as it
+is, but its precision and false shots mean little there: a clip can hold a tip or putback that the
+play-by-play does not list. `weak.py score` reports per group (blocked or not, made or missed,
+confidence, type) and counts those extra predictions without calling them false.
+
+Measured on 2026-11-26 against the dev hand labels (`weak.py validate-clips`: each hand-labeled
+clip stands in for the game video, and the play is the one its notes quote):
+
+- **Make/miss and type.** ESPN's make/miss is the hand label's on 418 of 423 shots whose play could
+  be told from the notes (98.8%, 95% interval 97.3-99.5), and the mapped shot type on 397 of 411
+  (96.6%). Four of the five make/miss differences are the matching, not ESPN: the row is a putback
+  or a tip the play-by-play does not list, and its notes quote the rebound or the earlier miss
+  first. One is a real disagreement (`9d42b5437803`: ESPN logs a missed floater, the hand label a
+  make). The 2026-11-06 count was 347 of 348. `Layup Shot Putback` maps to `layup` and
+  `Tip Dunk Shot` to `dunk`, as the hand labels have them; hook shots get no type.
+- **Release from the shot-clock reset.** 107 dev shots are alone in their clip, isolated in the
+  play-by-play and show their play's clock on the bug. 77 have a reset to read (and are not
+  blocked): median error 0.00 s, median absolute error 0.19 s, 65 within 0.5 s (84%), 70 within the
+  evaluation's 0.75 s (91%, interval 82-96): 45 of 46 makes and 25 of 31 misses (the six misses that are off were not looked at in the frames).
+- **The offsets** are the medians of those same 77 shots, so that error is in-sample: jump shots
+  1.46 s after the release for a make and 1.65 s for a miss (48 shots), layups 0.95 and 1.15 (15),
+  dunks 0.35 and 0.75 (7), floaters 1.45 and 1.75 (6). The misses match the 2026-11-06 figures
+  (1.64 s for jump shots, 1.0 s for layups); a make is reset about 0.2 s sooner, as the ball drops
+  through. Tips and hook shots had no example and their offsets are guesses.
+- **Release from the game clock** (30 shots with no reset, 18 of them blocked): median absolute
+  error 0.48 s, 19 within 0.75 s (63%), 10 of the 18 blocks. The bug shows ESPN's clock a median
+  1.5 s after the release (1.8 s for a block), 10th to 90th percentile 0.5 to 2.4 s. These rows are
+  `low`: good for "this clip holds one blocked shot", not for scoring a release time.
+- **End to end** on one dev game (PHI@SAC 2026-03-19): 192 field-goal attempts, 92 with footage, 41
+  rows, 40 of them makes. Only one pairs with one of that game's 8 hand labels (the hand labels are
+  misses, putbacks and blocks; the weak rows are isolated makes), so the clips above are the check.
+
+The first batch, the night of 2026-11-26: two new games only (NYK@SAS 2026-06-05, PHI@CLE
+2025-11-05), because YouTube refused every download but one from 00:15 on ("confirm you're not a
+bot"; several agents were downloading from the same address). Of their 350 field-goal attempts:
+157 had no footage (45%), 4 a bug score that disagrees with ESPN (1%), 26 another attempt within
+5 s (7%), 68 no cut-free span (19%), none a cut in the finished clip; 95 were kept (27%): 82 makes
+and 13 misses, 5 of them blocked; 58 `high`, 14 `medium`, 23 `low`. That is 36 and 59 rows a game
+(41 on the dev game), against the 38 forecast, and 1 to 7 misses a game. A 15-minute game took
+10 minutes on a loaded machine: download 1-2, timeline 1.5, clips the rest (14 MB each).
+
+- ESPN's and ABC's bug: the timeline reads its clock and score (after the full-width read), but not
+  its shot clock, so 20 of the 36 Finals rows are `low`. SAS@NYK 2026-06-08 was dropped for score
+  disagreement before the full-width read existed and has not been rerun.
+- Ballform on those 95 clips (`weak.py score`, code at 62f9ae0 plus this pipeline; 95% intervals; two
+  games, so the intervals are too narrow): found 65 (68%, 59-77), found and called right 61 (64%,
+  54-73), make/miss right on 61 of the 62 it called. Unblocked 64 of 90 found (71%), blocked 1 of
+  5; makes 59 of 82 (72%), misses 6 of 13, unblocked misses 5 of 8. Shot type right on 54 of 64. 18
+  of the 72 reset-timed clips got no shot at all from Ballform; the two looked at (contact sheets)
+  show the shot where the weak row puts it, during a pan to the basket. Where Ballform did find a
+  shot near a reset-timed row, it was within 0.75 s of the weak release in 48 of 54 clips.
+
+
+
+Gotchas:
+
+- Apple Vision cannot load its models inside a sandboxed shell; the OCR then failed without a word
+  and every frame read as "no bug". `scorebug.py` now raises instead.
+- YouTube's search differs from call to call and under load answers with a few results, so `run`
+  searches again before deciding a game has no upload (`--retry-no-video` for games already skipped).
+  When YouTube refuses a download ("confirm you're not a bot") `run` waits (2 minutes, longer while refusals keep coming), goes on to the next game and comes back to the refused ones in a later pass.
+- The uploads are highlight packages: nearly every kept shot is a make. Count misses, not shots, when
+  judging how far a batch goes.
+
 ## fixed-camera footage (non-NBA)
 
 No play-by-play or scorebug: download with `video.py download`, find shots in

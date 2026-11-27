@@ -242,8 +242,9 @@ def athletes(summary: dict) -> dict[str, tuple[str, str, str]]:
         abbr = nba_abbr(team["team"]["abbreviation"])
         for block in team.get("statistics", []):
             for entry in block.get("athletes", []):
-                a = entry["athlete"]
-                found[a["id"]] = (a.get("displayName", ""), a.get("jersey", ""), abbr)
+                a = entry.get("athlete") or {}
+                if a.get("id"):  # some summaries list a player with no id
+                    found[a["id"]] = (a.get("displayName", ""), a.get("jersey", ""), abbr)
     return found
 
 
