@@ -1,0 +1,443 @@
+"""Fine-tune RF-DETR-M on Ballform's own frames and export it as a drop-in for the shipped detector.
+
+    train    RF-DETR-M from COCO weights on the COCO-format dataset, then export
+    export   a training checkpoint -> ONNX with the shipped model's input/output schema
+    compare  old and new ONNX models over a held-out split: recall and false positives per class
+
+The shipped model (ortizeg/basketball-rf-detr-m-640) takes a 1x3x640x640 normalized image and returns
+`dets` (1x300x4, cxcywh in 0-1) and `labels` (1x300x11 logits) where the logit index is the Roboflow
+category id (0 unused, 1 ball ... 10 rim). rfdetr trains with contiguous 0-based labels and a spare
+last slot, so `export` moves the classification rows back to those ids. See docs/detector-finetune.md.
+
+Training needs the rfdetr package, which is not a Ballform dependency:
+
+    uv run --with "rfdetr[train,loggers]" --with onnx --with onnxsim \
+        python scripts/train_detector.py train --data ~/Documents/ballform-detector-data/dataset \
+        --output ~/Documents/ballform-detector-data/runs/m640
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.basketball import BasketballDetector, preprocess  # noqa: E402
+
+RESOLUTION = 640
+QUERIES = 300
+# Output index -> class, as in the shipped model.
+SCHEMA = {1: "ball", 2: "ball-in-basket", 3: "number", 4: "player", 5: "player-in-possession",
+          6: "player-jump-shot", 7: "player-layup-dunk", 8: "player-shot-block", 9: "referee", 10: "rim"}
+OUTPUTS = len(SCHEMA) + 1
+BALLS, PLAYERS, RIM = {1, 2}, {4, 5, 6, 7, 8}, 10
+DEFAULT_DATA = Path.home() / "Documents/ballform-detector-data/dataset"
+DEFAULT_WEIGHTS = Path.home() / "Documents/ballform-detector-data/weights/rf-detr-medium.pth"
+
+
+# ---------------------------------------------------------------- schema
+
+def schema_rows(class_names):
+    """For each of the 11 output slots, the trained label index that belongs there (or None).
+
+    `class_names` is the trained label order: rfdetr numbers the dataset's categories 0..n-1 by
+    ascending category id."""
+    by_name = {name: index for index, name in enumerate(class_names)}
+    unknown = set(by_name) - set(SCHEMA.values())
+    if unknown:
+        raise ValueError(f"Dataset classes outside the detector schema: {sorted(unknown)}")
+    return [by_name.get(SCHEMA.get(slot)) for slot in range(OUTPUTS)]
+
+
+def reorder_head(weight, bias, rows, dead_bias=-20.):
+    """Classification weight/bias with each schema slot filled from its trained row.
+
+    Slots with no trained class (slot 0, or a class absent from the dataset) get zero weights and
+    a large negative bias, so their sigmoid score is ~0 and they can never be selected."""
+    weight, bias = np.asarray(weight), np.asarray(bias)
+    new_weight = np.zeros((len(rows), weight.shape[1]), weight.dtype)
+    new_bias = np.full(len(rows), dead_bias, bias.dtype)
+    for slot, row in enumerate(rows):
+        if row is not None:
+            new_weight[slot], new_bias[slot] = weight[row], bias[row]
+    return new_weight, new_bias
+
+
+def dataset_class_names(data):
+    """Trained label order of a COCO dataset directory."""
+    coco = json.loads((Path(data) / "train/_annotations.coco.json").read_text())
+    return [c["name"] for c in sorted(coco["categories"], key=lambda c: c["id"])]
+
+
+# ---------------------------------------------------------------- train
+
+def subset(data, out, limit):
+    """A small copy of the dataset (symlinked images) for a smoke test."""
+    for split in ("train", "valid", "test"):
+        coco = json.loads((Path(data) / split / "_annotations.coco.json").read_text())
+        images = coco["images"][:: max(1, len(coco["images"]) // limit)][:limit]
+        keep = {image["id"] for image in images}
+        coco["images"] = images
+        coco["annotations"] = [a for a in coco["annotations"] if a["image_id"] in keep]
+        folder = Path(out) / split
+        if folder.exists():
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True)
+        for image in images:
+            os.symlink(Path(data).resolve() / split / image["file_name"], folder / image["file_name"])
+        (folder / "_annotations.coco.json").write_text(json.dumps(coco))
+    return Path(out)
+
+
+def _time_training(record):
+    """Make rfdetr's Lightning trainer report seconds per optimisation step into `record`."""
+    import pytorch_lightning as pl
+    import rfdetr.training as training   # RFDETR.train() imports build_trainer from here when called
+
+    class StepTimer(pl.Callback):
+        def on_train_batch_start(self, trainer, module, batch, batch_idx):
+            self.started = time.perf_counter()
+
+        def on_train_batch_end(self, trainer, module, outputs, batch, batch_idx):
+            record.setdefault("step_seconds", []).append(time.perf_counter() - self.started)
+
+        def on_validation_start(self, trainer, module):
+            self.validation = time.perf_counter()
+
+        def on_validation_end(self, trainer, module):
+            record.setdefault("validation_seconds", []).append(time.perf_counter() - self.validation)
+
+    build = training.build_trainer
+
+    def build_with_timer(*args, **kwargs):
+        trainer = build(*args, **kwargs)
+        trainer.callbacks.append(StepTimer())
+        return trainer
+
+    training.build_trainer = build_with_timer
+
+
+def train(args):
+    from rfdetr import RFDETRMedium
+
+    output = Path(args.output).expanduser()
+    output.mkdir(parents=True, exist_ok=True)
+    data = Path(args.data).expanduser()
+    if args.limit:
+        data = subset(data, output / "subset", args.limit)
+    class_names = dataset_class_names(data)
+    schema_rows(class_names)  # fail before training, not after
+    weights = Path(args.weights).expanduser()
+    weights.parent.mkdir(parents=True, exist_ok=True)
+    # COCO weights are trained at 576; rfdetr interpolates the position embeddings to the 640 grid.
+    model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(weights))
+    timing = {}
+    _time_training(timing)
+    started = time.time()
+    model.train(dataset_dir=str(data), output_dir=str(output), epochs=args.epochs, batch_size=args.batch_size,
+                grad_accum_steps=args.grad_accum, lr=args.lr, resolution=RESOLUTION, device=args.device,
+                num_workers=args.workers, tensorboard=False, progress_bar=None if args.quiet else "tqdm")
+    timing["wall_seconds"] = time.time() - started
+    steps = timing.get("step_seconds", [])
+    warm = steps[2:] if len(steps) > 4 else steps
+    timing.update(steps=len(steps), batch_size=args.batch_size, device=args.device,
+                  seconds_per_step=float(np.median(warm)) if warm else None,
+                  images_per_second=args.batch_size / float(np.median(warm)) if warm else None)
+    timing.pop("step_seconds", None)
+    (output / "timing.json").write_text(json.dumps(timing, indent=1))
+    print("timing", json.dumps(timing))
+    # Export the best checkpoint of the run (rfdetr keeps the better of the regular and EMA weights),
+    # not whatever the last step left in memory.
+    best = output / "checkpoint_best_total.pth"
+    if best.exists():
+        model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(best), num_classes=len(class_names))
+    onnx_path = export_model(model, class_names, output / "basketball-rfdetr-ballform.onnx")
+    verify(onnx_path, args.verify_frame)
+    return onnx_path
+
+
+# ---------------------------------------------------------------- export
+
+def export_model(model, class_names, target):
+    """Write `target` with the shipped schema from an rfdetr model whose head is in training order."""
+    import torch
+
+    network = model.model.model
+    head = network.class_embed
+    rows = schema_rows(class_names)
+    if head.out_features != len(class_names) + 1:
+        raise ValueError(f"Head has {head.out_features} outputs for {len(class_names)} classes")
+    # Reference outputs in training order, to check the exported file against below.
+    probe = np.random.default_rng(0).integers(0, 255, (360, 640, 3), dtype=np.uint8)
+    network.eval()
+    with torch.no_grad():
+        reference = network(torch.from_numpy(preprocess(probe)).to(head.weight.device, head.weight.dtype))
+    ref_logits = reference["pred_logits"].float().cpu().numpy()
+    ref_boxes = reference["pred_boxes"].float().cpu().numpy()
+    weight, bias = reorder_head(head.weight.detach().cpu().numpy(), head.bias.detach().cpu().numpy(), rows)
+    # Only the decoder's classification layer feeds `labels`; the encoder proposal heads rank
+    # queries by their best class and stay as trained.
+    replacement = torch.nn.Linear(head.in_features, OUTPUTS)
+    with torch.no_grad():
+        replacement.weight.copy_(torch.from_numpy(weight))
+        replacement.bias.copy_(torch.from_numpy(bias))
+    network.class_embed = replacement.to(head.weight.device, head.weight.dtype)
+    target = Path(target)
+    work = target.parent / "export"
+    exported = Path(model.export(output_dir=str(work), shape=(RESOLUTION, RESOLUTION), opset_version=17,
+                                 batch_size=1, verbose=False))
+    shutil.copyfile(exported, target)
+    import onnxruntime as ort
+    session = ort.InferenceSession(str(target), providers=["CPUExecutionProvider"])
+    dets, labels = session.run(["dets", "labels"], {"input": preprocess(probe)})
+    worst = float(np.abs(dets - ref_boxes).max())
+    for slot, row in enumerate(rows):
+        if row is None:
+            if labels[..., slot].max() > -10:
+                raise SystemExit(f"Unused output {slot} can score")
+        else:
+            worst = max(worst, float(np.abs(labels[..., slot] - ref_logits[..., row]).max()))
+    if worst > 1e-2:
+        raise SystemExit(f"Exported ONNX differs from the trained model by {worst:.4f}")
+    print(f"export matches the trained model (max difference {worst:.2e}); classes moved to their schema slots")
+    (target.with_suffix(".json")).write_text(json.dumps({"classes": SCHEMA, "trained_order": class_names,
+                                                         "resolution": RESOLUTION}, indent=1))
+    return target
+
+
+def export(args):
+    from rfdetr import RFDETRMedium
+
+    model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(Path(args.checkpoint).expanduser()),
+                         num_classes=len(dataset_class_names(Path(args.data).expanduser())))
+    target = export_model(model, dataset_class_names(Path(args.data).expanduser()), Path(args.onnx).expanduser())
+    verify(target, args.verify_frame)
+
+
+def verify(path, frame_path=None, backends=("cpu",)):
+    """The ONNX file has the shipped schema and loads and runs through app/basketball.py."""
+    import onnxruntime as ort
+
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    inputs = [(i.name, list(i.shape)) for i in session.get_inputs()]
+    outputs = {o.name: list(o.shape) for o in session.get_outputs()}
+    if inputs != [("input", [1, 3, RESOLUTION, RESOLUTION])]:
+        raise SystemExit(f"Unexpected ONNX input {inputs}")
+    if outputs != {"dets": [1, QUERIES, 4], "labels": [1, QUERIES, OUTPUTS]}:
+        raise SystemExit(f"Unexpected ONNX outputs {outputs}")
+    frame = cv2.imread(str(frame_path)) if frame_path else None
+    if frame is None:
+        frame = np.random.default_rng(0).integers(0, 255, (720, 1280, 3), dtype=np.uint8)
+    for backend in backends:
+        detector = BasketballDetector(path, backend=backend)
+        found = detector.detect(frame)
+        print(f"verified {path}: schema ok, app.basketball backend={detector.backend} returned {len(found)} objects")
+    return True
+
+
+# ---------------------------------------------------------------- compare
+
+class OnnxModel:
+    def __init__(self, path, backend="cpu"):
+        self.detector = BasketballDetector(Path(path).expanduser(), backend=backend)
+
+    def __call__(self, image, threshold):
+        """[(class, score, x1, y1, x2, y2)] in pixels, the app's decode with every class kept."""
+        detector = self.detector
+        if detector.session is None:
+            raw = [np.asarray(v) for v in detector._fast.raw(image)]
+        else:
+            raw = detector.session.run(None, {detector.session.get_inputs()[0].name: preprocess(image)})
+        boxes = next(v for v in raw if v.shape[-1] == 4)[0]
+        logits = next(v for v in raw if v.shape[-1] == OUTPUTS)[0]
+        scores = 1 / (1 + np.exp(-np.clip(logits, -80, 80)))
+        height, width = image.shape[:2]
+        found = []
+        for query, category in zip(*np.nonzero(scores >= threshold)):
+            if category == 0:
+                continue
+            cx, cy, w, h = boxes[query]
+            found.append((int(category), float(scores[query, category]), (cx - w / 2) * width, (cy - h / 2) * height,
+                          (cx + w / 2) * width, (cy + h / 2) * height))
+        return found
+
+
+def app_views(model, image, threshold):
+    """What the app runs: the full view, and the two 60%-wide side crops when it has no ball at 0.65."""
+    found = model(image, threshold)
+    if any(c in BALLS and s >= .65 for c, s, *_ in found):
+        return found
+    height, width = image.shape[:2]
+    crop = round(width * .60)
+    for x1, x2 in ((0, crop), (width - crop, width)):
+        for c, s, a, b, cc, d in model(image[:, x1:x2], threshold):
+            if c in BALLS:  # the app takes only balls from the side crops
+                found.append((c, s, a + x1, b, cc + x1, d))
+    return found
+
+
+def iou(a, b):
+    inter = max(0., min(a[2], b[2]) - max(a[0], b[0])) * max(0., min(a[3], b[3]) - max(a[1], b[1]))
+    return inter / max((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter, 1e-9)
+
+
+def same_object(truth, box, ball):
+    if not ball:
+        return iou(truth, box) >= .5
+    # Balls are ~10-25 px: a centre inside the labeled ball counts, as the app tracks centres.
+    radius = max(truth[2] - truth[0], truth[3] - truth[1]) / 2
+    centre = np.hypot((truth[0] + truth[2] - box[0] - box[2]) / 2, (truth[1] + truth[3] - box[1] - box[3]) / 2)
+    return iou(truth, box) >= .3 or centre <= max(radius, 3.)
+
+
+# Ball-in-basket is not pooled with ball: it boxes the hoop and net with a ball in it, not the ball.
+GROUPS = {"ball": {1}, "rim": {RIM}, "player (any role)": PLAYERS, "referee": {9}, "number": {3},
+          **{name: {slot} for slot, name in SCHEMA.items() if slot in (2, 5, 6, 7, 8)}}
+
+
+def match(truths, found, ball):
+    """Greedy one-to-one matching, best score first. Returns (matched truth flags, unmatched detections)."""
+    matched, false = [False] * len(truths), 0
+    merged = []
+    for det in sorted(found, key=lambda d: -d[1]):  # one detection per object across classes and views
+        if not any(same_object(det[2:], other[2:], ball) for other in merged):
+            merged.append(det)
+    for det in merged:
+        hit = next((i for i, truth in enumerate(truths) if not matched[i] and same_object(truth, det[2:], ball)), None)
+        if hit is None:
+            false += 1
+        else:
+            matched[hit] = True
+    return matched, false
+
+
+def net_zone(rim):
+    x1, y1, x2, y2 = rim
+    w = x2 - x1
+    return x1 - .15 * w, y1 - .3 * (y2 - y1), x2 + .15 * w, y2 + w
+
+
+def evaluate(model, data, split, threshold, views, limit=None):
+    coco = json.loads((Path(data) / split / "_annotations.coco.json").read_text())
+    by_image = collections.defaultdict(list)
+    for annotation in coco["annotations"]:
+        x, y, w, h = annotation["bbox"]
+        by_image[annotation["image_id"]].append((annotation["category_id"], [x, y, x + w, y + h],
+                                                 annotation.get("source", "")))
+    images = coco["images"][:: max(1, len(coco["images"]) // limit)][:limit] if limit else coco["images"]
+    stats = collections.defaultdict(lambda: collections.Counter())
+    for image in images:
+        frame = cv2.imread(str(Path(data) / split / image["file_name"]))
+        found = app_views(model, frame, threshold) if views == "app" else model(frame, threshold)
+        kind, truths = image.get("kind", "all"), by_image[image["id"]]
+        for scope in (kind, "all"):
+            stats[(scope, "images")]["n"] += 1
+            for name, classes in GROUPS.items():
+                ball = classes == {1}
+                wanted = [(box, source) for c, box, source in truths if c in classes]
+                matched, false = match([box for box, _ in wanted], [d for d in found if d[0] in classes], ball)
+                row = stats[(scope, name)]
+                row["labeled"] += len(wanted)
+                row["found"] += sum(matched)
+                row["false"] += false
+                if name == "ball":
+                    for (_, source), hit in zip(wanted, matched):
+                        stats[(scope, f"ball labeled by {source}")]["labeled"] += 1
+                        stats[(scope, f"ball labeled by {source}")]["found"] += hit
+            # The app takes both ball classes as ball candidates, so either one firing where no
+            # ball (or no ball in the basket) is labeled is a false ball to it.
+            balls = [d for d in found if d[0] in BALLS]
+            ball_truths = [box for c, box, _ in truths if c == 1]
+            basket_truths = [box for c, box, _ in truths if c == 2]
+
+            def real(d):
+                return (any(same_object(t, d[2:], True) for t in ball_truths) if d[0] == 1
+                        else any(iou(t, d[2:]) >= .5 for t in basket_truths))
+
+            for tag in {t.split(":")[0] for t in image.get("tags", [])}:
+                row = stats[(scope, f"hard negative: {tag}")]
+                row["frames"] += 1
+                if tag in ("net_fp", "hand_under_net", "empty_net"):
+                    zones = [net_zone(box) for c, box, _ in truths if c == RIM]
+                    wrong = sum(any(z[0] <= (d[2] + d[4]) / 2 <= z[2] and z[1] <= (d[3] + d[5]) / 2 <= z[3] for z in zones)
+                                and not real(d) for d in balls)
+                else:
+                    wrong = sum(not real(d) for d in balls)
+                row["false balls"] += wrong
+                row["frames with a false ball"] += bool(wrong)
+    return {" / ".join(key): dict(value) for key, value in sorted(stats.items())}
+
+
+def compare(args):
+    data = Path(args.data).expanduser()
+    report = {"split": args.split, "threshold": args.threshold, "views": args.views, "models": {}}
+    for label, path in (("old", args.old), ("new", args.new)):
+        report["models"][label] = evaluate(OnnxModel(path, args.backend), data, args.split, args.threshold,
+                                           args.views, args.limit)
+    old, new = report["models"]["old"], report["models"]["new"]
+    print(f"{args.split} split, threshold {args.threshold}, views {args.views}")
+    print(f"{'scope / class':58} {'labeled':>8} {'old found':>10} {'new found':>10} {'old false':>10} {'new false':>10}")
+    for key in old:
+        a, b = old[key], new.get(key, {})
+        if "labeled" in a:
+            recall = lambda row: f"{row.get('found', 0)} ({row.get('found', 0) / max(a['labeled'], 1):.0%})"
+            print(f"{key:58} {a['labeled']:>8} {recall(a):>10} {recall(b):>10} "
+                  f"{a.get('false', ''):>10} {b.get('false', ''):>10}")
+        elif "frames" in a:
+            print(f"{key:58} {a['frames']:>8} frames; false balls old {a.get('false balls', 0)} "
+                  f"new {b.get('false balls', 0)}; frames with one old {a.get('frames with a false ball', 0)} "
+                  f"new {b.get('frames with a false ball', 0)}")
+    if args.report:
+        Path(args.report).expanduser().write_text(json.dumps(report, indent=1))
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("train", help="fine-tune from COCO weights, then export")
+    p.add_argument("--data", default=str(DEFAULT_DATA))
+    p.add_argument("--output", required=True)
+    p.add_argument("--weights", default=str(DEFAULT_WEIGHTS), help="COCO RF-DETR-M weights (downloaded if absent)")
+    p.add_argument("--epochs", type=int, default=40)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--grad-accum", type=int, default=4, help="batch-size x grad-accum should be 16")
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--device", default="cuda", help="cuda, mps or cpu")
+    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--limit", type=int, help="smoke test: train on this many images per split")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--verify-frame", help="an image to run through app/basketball.py after export")
+    p.set_defaults(run=train)
+    p = commands.add_parser("export", help="checkpoint -> ONNX in the shipped schema")
+    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--data", default=str(DEFAULT_DATA), help="dataset the checkpoint was trained on (class order)")
+    p.add_argument("--onnx", required=True)
+    p.add_argument("--verify-frame")
+    p.set_defaults(run=export)
+    p = commands.add_parser("compare", help="old vs new model on a held-out split")
+    p.add_argument("--old", default="models/basketball-rfdetr.onnx")
+    p.add_argument("--new", required=True)
+    p.add_argument("--data", default=str(DEFAULT_DATA))
+    p.add_argument("--split", default="test", choices=("valid", "test"))
+    p.add_argument("--threshold", type=float, default=.25, help="the app's decode threshold")
+    p.add_argument("--views", default="app", choices=("app", "full"))
+    p.add_argument("--backend", default="cpu", choices=("cpu", "coreml", "mlx", "auto"))
+    p.add_argument("--limit", type=int)
+    p.add_argument("--report", help="write the full comparison as JSON")
+    p.set_defaults(run=compare)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    main()
