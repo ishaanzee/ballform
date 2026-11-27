@@ -119,8 +119,9 @@ def test_candidates_are_kept_and_the_choice_is_unchanged_without_the_filter(monk
     finally:
         vision.close()
         plain.close()
-    # Full frame, then both side crops (no full-frame ball reached .65).
-    assert [c[4] for c in vision.ball_candidates] == [0, 1, 2]
+    # Full frame, both side crops (no full-frame ball reached .65) and, on this fixed
+    # camera, the native crop around the previous ball.
+    assert [c[4] for c in vision.ball_candidates] == [0, 1, 2, 4]
     assert chosen == expected and chosen.x == pytest.approx(.3)
     assert vision.forced_side_crop_frames == 0
 
@@ -230,3 +231,26 @@ def test_frames_skipped_for_no_players_are_not_counted_as_forced_side_crops(monk
         vision.close()
     assert vision.forced_side_crop_frames == 0
     assert [c[4] for c in vision.ball_candidates] == [0]
+
+
+def test_filter_is_on_for_fixed_cameras_and_the_switch_overrides(monkeypatch):
+    from app.ball_select import ENV, enabled
+
+    monkeypatch.delenv(ENV, raising=False)
+    assert enabled("courtside") and enabled("elevated") and not enabled("moving") and not enabled()
+    monkeypatch.setenv(ENV, "1")
+    assert enabled("moving") and enabled()
+    monkeypatch.setenv(ENV, "0")
+    assert not enabled("courtside")
+
+
+def test_a_faint_native_ball_does_not_start_a_track_with_the_filter_on():
+    static = StaticBallFilter()
+    static.size = SIZE
+    faint, sure = ball(12, .7, .4, confidence=.5), ball(12, .2, .2, confidence=.7)
+    # Region kinds 3 and 4 are a fixed camera's native crops.
+    assert static.choose([(faint, 3, 1)], None, None, 12, 12 / FPS, [], []) is None
+    assert static.choose([(faint, 1, 1)], None, None, 12, 12 / FPS, [], []) is faint
+    assert static.choose([(faint, 4, 1), (sure, 4, 1)], None, None, 12, 12 / FPS, [], []) is sure
+    # Beside the tracker's ball it continues the track.
+    assert static.choose([(faint, 3, 1)], ball(11, .69, .4), None, 12, 12 / FPS, [], []) is faint

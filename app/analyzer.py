@@ -922,7 +922,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                 raise
             pipeline_fallback = f"Prefetch detector initialization failed: {type(exc).__name__}: {exc}"
             pipeline_depth = 1
-    static_ball_filter = static_ball_filter_enabled() and game_mode
+    static_ball_filter = static_ball_filter_enabled(profile) and game_mode
     court_vision = CandidateCourtVision(game_pose_model, ball_model, device, profile, court,
                                         static_filter=StaticBallFilter() if static_ball_filter else None
                                         ) if game_mode else None
@@ -1037,6 +1037,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                 prior_ball = None
                 if court_vision and court_vision.static_filter:
                     court_vision.static_filter.reset()
+                if court_vision and court_vision.hoops:
+                    court_vision.hoops.reset()
             frame_rim = tracked_rims.get(frame_no) if profile == "moving" else rim
             if auto_rim and court_vision and (court_vision.rims or fallback_rims):
                 frame_rim = xywh(max(court_vision.rims or fallback_rims)[1])
@@ -1218,6 +1220,13 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                         "rim_static_hoop_frames": rim_stats.get("static_hoop_frames"),
                         "rim_detection_error": rim_detection_error,
                         "rim_tile_search": rim_tile_search,
+                        # Fixed cameras: source-resolution crops around a steady hoop and the
+                        # predicted ball (app/native_crops.py).
+                        "native_crops": {"frames": court_vision.native_crop_frames,
+                                         "crops": court_vision.native_crops,
+                                         "ball_selected_frames": court_vision.native_ball_selected_frames,
+                                         "rim_frames": court_vision.native_rim_frames}
+                                        if court_vision and court_vision.hoops is not None else None,
                         "rim_tracking_frames": len(tracked_rims),
                         "rim_tracking_lost": rim_tracking_lost,
                         "pose_predict_calls": court_vision.pose_predict_calls if court_vision else None,

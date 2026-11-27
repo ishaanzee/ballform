@@ -13,6 +13,7 @@ from app.basketball import (BasketballDetector, BALL_CLASSES, PLAYER_CLASSES, PO
                             SHOT_EVENT_CLASSES)
 from app import pose as pose_settings
 from app.camera_motion import FLASH_RISE
+from app import native_crops
 from app.rim import rim_candidates
 
 # COCO-17 -> the MediaPipe indices used by the existing drawing/scoring code.
@@ -29,6 +30,8 @@ COURT_PROFILES = {"elevated", "courtside"}
 # Feet may be this fraction of the person's height outside the polygon (about a
 # body width), so a player standing on the line is not dropped.
 COURT_MARGIN = .25
+# A full-frame ball this confident ends the search: no side crops or native crops for the ball.
+FOUND_BALL_CONF = .65
 
 
 CAMERA_ERROR = ("Camera must be moving, elevated or courtside. The auto and broadcast profiles were removed: "
@@ -112,6 +115,18 @@ class CourtVision:
         # the crops alone took courtside shots found from 6 to 10 of 18). Ball crops without the
         # side-crop pose were no faster, since the pose passes overlap the crops.
         self.tiled = True
+        # Fixed cameras also look at source-resolution crops around a steady hoop and the
+        # ball's predicted position (app/native_crops.py). A panning camera has neither a
+        # steady hoop nor, at broadcast ball sizes, the need.
+        self.hoops = native_crops.HoopMemory() if profile in COURT_PROFILES else None
+        self.native_crop_frames = 0
+        self.native_crops = 0
+        self.native_ball_selected_frames = 0
+        self.native_rim_frames = 0
+        # Last detect(): (x1, y1, x2, y2, objects) per detector pass in source pixels, and each
+        # pass's kind (native_crops.FULL, SIDE_LEFT, SIDE_RIGHT, HOOP, BALL).
+        self.ball_regions: list[tuple] = []
+        self.ball_region_kinds: list[int] = []
         self.imgsz = 1280
         self.raw_people = 0
         self.timing_seconds = {"total": 0.0, "pose": 0.0, "ball": 0.0}
@@ -137,6 +152,20 @@ class CourtVision:
             if executor is not None:
                 executor.shutdown(wait=True)
         self._ball_executor = self._pose_executor = None
+
+    def _rims_from_hoop_crops(self, width, height):
+        """Add the hoop crops' rim boxes for hoops the full frame did not box."""
+        found = []
+        for (*region, objects), kind in zip(self.ball_regions, self.ball_region_kinds):
+            if kind == native_crops.HOOP:
+                found += [(conf, native_crops.to_frame(box, region, width, height))
+                          for conf, box in rim_candidates(objects)]
+        added = False
+        for conf, box in sorted(found, reverse=True):
+            if not any(native_crops.same_hoop(box, other) for _, other in self.rims):
+                self.rims.append((conf, box))
+                added = True
+        self.native_rim_frames += added
 
     def _detect_basketball_objects(self, frame):
         started = time.perf_counter()
@@ -184,7 +213,12 @@ class CourtVision:
         return [data for data, _ in results]
 
     def detect(self, frame, frame_no, time_s, previous_ball=None, prior_ball=None,
-               prefetched_objects=None):
+               prefetched_objects=None, rims=()):
+        """Poses, their landmark maps and the chosen ball for one frame.
+
+        ``rims`` are hoop boxes (normalized xyxy) already known for a fixed camera, such as
+        the tile search's; native crops are cut around them as around the hoops seen here.
+        """
         started = time.perf_counter()
         height, width = frame.shape[:2]
         candidates, balls = [], []
@@ -196,24 +230,47 @@ class CourtVision:
                        if cls in SHOT_EVENT_CLASSES and conf >= .3]
         self.unposed = []
         self.rims = rim_candidates(basketball_objects)
+        self.ball_regions, self.ball_region_kinds = [], []
         if (basketball_objects is not None and self.profile == "moving"
                 and not any(cls in PLAYER_CLASSES and conf >= .4 for cls, conf, _ in basketball_objects)):
             self.raw_people = 0
             self.timing_seconds["total"] += time.perf_counter() - started
             return [], [], None
         ball_regions = [(0, 0, width, height, basketball_objects)] if basketball_objects is not None else []
+        region_kinds = [native_crops.FULL] * len(ball_regions)
+        ball_missing = basketball_objects is not None and not any(
+            cls in BALL_CLASSES and conf >= FOUND_BALL_CONF for cls, conf, _ in basketball_objects)
+        native_plan = []
+        if self.hoops is not None and basketball_objects is not None:
+            seen_rims = [box for _, box in self.rims]
+            self.hoops.observe(seen_rims)
+            native_plan = native_crops.plan(
+                width, height, self.hoops.steady(rims), seen_rims, ball_missing, previous_ball,
+                native_crops.predicted_ball(previous_ball, prior_ball, frame_no, time_s))
+        side_regions = list(regions(width, height, True))[1:] if self.tiled and ball_missing else []
         side_ball_future = None
-        if basketball_objects is not None and self.tiled and not any(
-                cls in BALL_CLASSES and conf >= .65 for cls, conf, _ in basketball_objects):
+        if side_regions or native_plan:
             if self._ball_executor is None:
                 self._ball_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ballform-ball-crops")
-            side_regions = list(regions(width, height, True))[1:]
-            def detect_side_crops():
-                crops = [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in side_regions]
-                return [(*region, objects) for region, objects
-                        in zip(side_regions, self._detect_basketball_batch(crops))]
-            side_ball_future = self._ball_executor.submit(detect_side_crops)
-            self.ball_crop_overlap_frames += 1
+            def detect_crops():
+                found, kinds = [], []
+                if side_regions:
+                    crops = [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in side_regions]
+                    found = [(*region, objects) for region, objects
+                             in zip(side_regions, self._detect_basketball_batch(crops))]
+                    kinds = [native_crops.SIDE_LEFT, native_crops.SIDE_RIGHT][:len(found)]
+                # A side crop that found the ball leaves only the crops wanted for the rim.
+                ball_found = any(cls in BALL_CLASSES and conf >= FOUND_BALL_CONF
+                                 for *_, objects in found for cls, conf, _ in objects)
+                wanted = [(kind, region) for kind, region, for_rim in native_plan if for_rim or not ball_found]
+                if wanted:
+                    crops = [frame[y1:y2, x1:x2] for _, (x1, y1, x2, y2) in wanted]
+                    found += [(*region, objects) for (_, region), objects
+                              in zip(wanted, self._detect_basketball_batch(crops))]
+                    kinds += [kind for kind, _ in wanted]
+                return found, kinds
+            side_ball_future = self._ball_executor.submit(detect_crops)
+            self.ball_crop_overlap_frames += bool(side_regions)
         pose_regions = list(regions(width, height, self.tiled))
         crops = [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in pose_regions]
         # Below POSE_CONF a pose is kept only where a detector player box will vouch for it
@@ -252,10 +309,20 @@ class CourtVision:
                                            max(bx2-bx1, by2-by1) / (2*max(width, height))))
         if side_ball_future is not None:
             wait_started = time.perf_counter()
-            side_ball_regions = side_ball_future.result()
+            side_ball_regions, side_kinds = side_ball_future.result()
             self.side_crop_waits[frame_no] = time.perf_counter() - wait_started
             ball_regions.extend(side_ball_regions)
+            region_kinds.extend(side_kinds)
+        self.ball_regions, self.ball_region_kinds = ball_regions, region_kinds
+        native_kinds = [kind for kind in region_kinds if kind in native_crops.NATIVE_KINDS]
+        if native_kinds:
+            self.native_crop_frames += 1
+            self.native_crops += len(native_kinds)
+            self._rims_from_hoop_crops(width, height)
         side_ball_ids = set()
+        # Native-crop balls too faint to have ended the search: they may continue a track
+        # but not start one (a head or a net fills more of a crop than of the frame).
+        native_ball_ids, faint_native_ids = set(), set()
         for region_index, (x1, y1, x2, y2, objects) in enumerate(ball_regions):
             for category, confidence, box in objects:
                 if category not in BALL_CLASSES:
@@ -265,9 +332,13 @@ class CourtVision:
                                       ((by1+by2)*(y2-y1)/2+y1)/height, confidence,
                                       max((bx2-bx1)*(x2-x1), (by2-by1)*(y2-y1))/(2*max(width,height)))
                 balls.append(candidate)
-                if region_index > 0:
+                if region_kinds[region_index] in native_crops.NATIVE_KINDS:
+                    native_ball_ids.add(id(candidate))
+                    if confidence < FOUND_BALL_CONF:
+                        faint_native_ids.add(id(candidate))
+                elif region_index > 0:
                     side_ball_ids.add(id(candidate))
-        if side_ball_future is not None:
+        if side_regions:
             self.side_crop_ball_candidates[frame_no] = len(side_ball_ids)
         people = merge_people(candidates)
         self.raw_people = len(people)
@@ -308,9 +379,10 @@ class CourtVision:
             selected = max(balls, key=cost, default=None)
             ball = selected if selected is not None and cost(selected) > -50 else None
         else:
-            ball = max(balls, key=lambda b: b.confidence, default=None)
-        if side_ball_future is not None:
+            ball = max((b for b in balls if id(b) not in faint_native_ids), key=lambda b: b.confidence, default=None)
+        if side_regions:
             self.side_crop_ball_selected[frame_no] = ball is not None and id(ball) in side_ball_ids
+        self.native_ball_selected_frames += ball is not None and id(ball) in native_ball_ids
         self.timing_seconds["total"] += time.perf_counter() - started
         return poses, maps, ball
 

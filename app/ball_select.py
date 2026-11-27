@@ -1,4 +1,8 @@
-"""Ball choice that will not hold a still false 'ball' (opt-in: BALLFORM_STATIC_BALL_FILTER=1).
+"""Ball choice that will not hold a still false 'ball'.
+
+On by default for the fixed-camera profiles, where a spare ball lying beside the court held the
+track through every shot of one video (qi4i, 2026-11-27), and opt-in for a moving camera;
+BALLFORM_STATIC_BALL_FILTER=1 or 0 turns it on or off for every profile.
 
 The frame loop's tracker (vision.CourtVision.detect) keeps one ball and gates new candidates
 around it, so an object the detector calls a ball that never moves (crowd at the top edge, a
@@ -9,8 +13,9 @@ WRIST_TORSOS torso lengths and it is not at a rim (a ball resting on the rim is 
 candidate is never chosen, a static previous ball does not gate the next choice, and when every
 confident full-frame ball is static the side crops run anyway.
 
-With the filter on or off, every ball candidate of every analyzed frame (full frame and side
-crops) is kept so the saved measurements can be chosen from again offline.
+With the filter on or off, every ball candidate of every analyzed frame (full frame, side
+crops and a fixed camera's native crops) is kept so the saved measurements can be chosen from
+again offline.
 """
 from __future__ import annotations
 
@@ -19,7 +24,7 @@ import os
 import time
 from statistics import median
 
-from app import vision
+from app import native_crops, vision
 from app.basketball import BALL_CLASSES, PLAYER_CLASSES
 from app.models import Detection
 from app.rim import rim_candidates
@@ -33,13 +38,15 @@ MAX_STATIC_TOLERANCE = .012
 MAX_GAP_FRAMES = 2
 WRIST_TORSOS = 1.5
 # vision.CourtVision.detect runs the side crops only without a full-frame ball this confident.
-SIDE_CROP_CONF = .65
+SIDE_CROP_CONF = vision.FOUND_BALL_CONF
 HISTORY_SECONDS = 1.5
 BALL_IN_BASKET = 2
 
 
-def enabled() -> bool:
-    return os.environ.get(ENV, "0") == "1"
+def enabled(profile: str | None = None) -> bool:
+    """Whether the filter runs for this camera profile: the switch when set, else fixed cameras only."""
+    setting = os.environ.get(ENV)
+    return setting == "1" if setting in {"0", "1"} else profile in vision.COURT_PROFILES
 
 
 def candidates_from(region_objects, width: int, height: int, frame_no: int, time_s: float):
@@ -60,8 +67,12 @@ def candidates_from(region_objects, width: int, height: int, frame_no: int, time
 
 
 def select(balls: list[Detection], previous: Detection | None, prior: Detection | None,
-           frame_no: int, time_s: float) -> Detection | None:
-    """vision.CourtVision.detect's choice: a constant-velocity gate around the previous ball."""
+           frame_no: int, time_s: float, faint_native: tuple = ()) -> Detection | None:
+    """vision.CourtVision.detect's choice: a constant-velocity gate around the previous ball.
+
+    ``faint_native`` are the native-crop balls below vision.FOUND_BALL_CONF, which may
+    continue a track but not start one.
+    """
     if previous and time_s - previous.time_s < .3:
         predicted = (previous.x, previous.y)
         if prior and previous.frame - prior.frame == frame_no - previous.frame:
@@ -77,7 +88,8 @@ def select(balls: list[Detection], previous: Detection | None, prior: Detection 
             return candidate.confidence - 3.0 * jump
         best = max(balls, key=cost, default=None)
         return best if best is not None and cost(best) > -50 else None
-    return max(balls, key=lambda b: b.confidence, default=None)
+    return max((b for b in balls if not any(b is faint for faint in faint_native)),
+               key=lambda b: b.confidence, default=None)
 
 
 def wrists_of(poses, width: int, height: int) -> list[tuple[float, float, float]]:
@@ -167,7 +179,9 @@ class StaticBallFilter:
             previous = prior = None
         elif prior is not None and self.is_static(prior, time_s, wrists, rims):
             prior = None
-        return select(moving, previous, prior, frame_no, time_s)
+        faint = tuple(ball for ball, kind, _ in found
+                      if kind in native_crops.NATIVE_KINDS and ball.confidence < vision.FOUND_BALL_CONF)
+        return select(moving, previous, prior, frame_no, time_s, faint)
 
 
 class CandidateCourtVision(vision.CourtVision):
@@ -176,16 +190,11 @@ class CandidateCourtVision(vision.CourtVision):
     def __init__(self, *args, static_filter: StaticBallFilter | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.static_filter = static_filter
-        # Last detect(): (x, y, confidence, radius, region) per candidate; region 0 is the full frame.
+        # Last detect(): (x, y, confidence, radius, region) per candidate; region 0 is the full
+        # frame, 1 and 2 the side crops, 3 and 4 a fixed camera's hoop and ball crops (native_crops).
         self.ball_candidates: list[tuple[float, float, float, float, int]] = []
         self.forced_side_crop_frames = 0
         self.static_choice_frames = 0
-        self._side_objects = None
-
-    def _detect_basketball_batch(self, frames):
-        objects = super()._detect_basketball_batch(frames)
-        self._side_objects = objects
-        return objects
 
     def detect(self, frame, frame_no, time_s, previous_ball=None, prior_ball=None,
                prefetched_objects=None, rims=()):
@@ -217,14 +226,13 @@ class CandidateCourtVision(vision.CourtVision):
                 hidden = {ball_objects[i] for i in confident}
                 passed = [o for k, o in enumerate(objects) if k not in hidden]
                 self.forced_side_crop_frames += 1
-        self._side_objects = None
         poses, maps, ball = super().detect(frame, frame_no, time_s, previous_ball, prior_ball,
-                                           prefetched_objects=passed)
-        regions_objects = [(0, 0, width, height, objects)]
-        if self._side_objects is not None:
-            side_regions = list(vision.regions(width, height, True))[1:]
-            regions_objects += [(*region, side) for region, side in zip(side_regions, self._side_objects)]
-        found = candidates_from(regions_objects, width, height, frame_no, time_s)
+                                           prefetched_objects=passed, rims=rims)
+        # The crops this frame ran, after the full frame with the balls hidden from the trigger.
+        regions_objects = [(0, 0, width, height, objects), *self.ball_regions[1:]]
+        kinds = [0, *self.ball_region_kinds[1:]]
+        found = [(ball_, kinds[index], category) for ball_, index, category
+                 in candidates_from(regions_objects, width, height, frame_no, time_s)]
         self.ball_candidates = [(b.x, b.y, b.confidence, b.radius, index) for b, index, _ in found]
         if self.static_filter is None:
             return poses, maps, ball
@@ -236,6 +244,6 @@ class CandidateCourtVision(vision.CourtVision):
             ball = chosen
             if frame_no in self.side_crop_ball_selected:
                 self.side_crop_ball_selected[frame_no] = ball is not None and any(
-                    b is ball and index > 0 for b, index, _ in found)
+                    b is ball and index in (1, 2) for b, index, _ in found)
         self.static_filter.observe(time_s, [b for b, _, _ in found], wrists, hoops)
         return poses, maps, ball
