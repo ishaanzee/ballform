@@ -90,6 +90,7 @@ Deeper write-ups, with the measurements behind them:
 - [Performance](docs/performance.md): model backends, pipelining, review video encoding, timings
 - [Cameras and clips](docs/cameras-and-clips.md): profiles, rim detection, make classifier
 - [Free-throw player match](docs/form-match.md): filming, measurements, player templates, matching, limits
+- [Detector fine-tune](docs/detector-finetune.md): the box-labeled dataset from Ballform's own frames, its measured label quality, and how to retrain the ball/rim detector (not trained yet)
 
 ## limits
 
