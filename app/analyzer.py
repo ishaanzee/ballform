@@ -112,6 +112,7 @@ def _device() -> str:
         import torch
         return "mps" if torch.backends.mps.is_available() else "cpu"
     except Exception:
+        logging.warning("Could not check for the Apple GPU; running models on the CPU", exc_info=True)
         return "cpu"
 
 
@@ -893,6 +894,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             if pipeline_request == "2":
                 raise
             pipeline_fallback = f"Prefetch detector initialization failed: {type(exc).__name__}: {exc}"
+            logging.warning("%s; analyzing one frame at a time", pipeline_fallback, exc_info=True)
             pipeline_depth = 1
     static_ball_filter = static_ball_filter_enabled() and game_mode
     court_vision = CandidateCourtVision(game_pose_model, ball_model, device, profile, court,
@@ -968,6 +970,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             rim = detect_fixed_rim(input_path, _basketball_detector("ball", loaded_models)[1])
         except Exception as exc:  # The rim is optional; analysis continues without outcomes.
             rim_detection_error = f"{type(exc).__name__}: {exc}"
+            logging.warning("Rim detection failed for %s; continuing without make/miss", input_path, exc_info=True)
     elif auto_rim and profile in COURT_PROFILES:
         report(.06, "Looking for the hoop")
         try:
@@ -975,6 +978,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                 input_path, _basketball_detector("ball", loaded_models)[1])
         except Exception as exc:  # Per-frame detection still runs without it.
             rim_detection_error = f"{type(exc).__name__}: {exc}"
+            logging.warning("Hoop search failed for %s; relying on per-frame detection", input_path, exc_info=True)
     stage_times["rim_tracking"] = time.perf_counter() - stage_started
     pose_tracker = PoseTracker(width / height, max_gap_frames=max(3, round(fps * .7)))
     handler_tracker = BallHandlerTracker(width / height) if game_mode else None

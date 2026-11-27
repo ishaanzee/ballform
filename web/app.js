@@ -153,12 +153,29 @@ $('#analyze').onclick = async () => {
     poll(job_id);
   } catch(e){ showError(e.message); }
 };
+let pollTimer=null, reconnecting=null;
+// The job runs on through network drops (phone locked, Safari backgrounded), so a failed poll is
+// retried for as long as the page is open: after 1 s, then 2, 4 ... up to 30 s, and at once
+// when the connection or the page comes back.
+function retryPoll(id, misses){
+  const wait=Math.min(30, 2**misses);
+  $('#progressText').classList.remove('error');
+  $('#progressText').textContent=`Reconnecting to the Mac… (try ${misses+1}, next in ${wait}s)`;
+  if(misses>=5)$('#retry').classList.remove('hidden');  // a way out if the Mac is gone for good
+  reconnecting=()=>{clearTimeout(pollTimer);reconnecting=null;poll(id,misses+1);};
+  pollTimer=setTimeout(reconnecting,wait*1000);
+}
+window.addEventListener('online',()=>reconnecting?.());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)reconnecting?.();});
 async function poll(id, misses=0){
+  let response, state;
   try{
-    // Keep polling through brief network drops (phone locked, Safari backgrounded); the job runs on.
-    const response=await fetch(apiUrl(`/api/jobs/${id}`)).catch(e=>{if(misses<30)return null;throw e;});
-    if(!response){$('#progressText').textContent='Lost the connection to the Mac; retrying…';return setTimeout(()=>poll(id,misses+1),2000);}
-    const state=await response.json();
+    response=await fetch(apiUrl(`/api/jobs/${id}`));
+    if(response.status>=500) throw new Error(`Server error ${response.status}`);  // e.g. mid-restart
+    state=await response.json();
+  }catch(e){return retryPoll(id,misses);}
+  try{
+    if(misses){misses=0;$('#retry').classList.add('hidden');}
     if(!response.ok) throw new Error(state.detail || 'Could not read the analysis job');
     if(state.pose_model_requested){
       const requested=poseModelLabels[state.pose_model_requested]||state.pose_model_requested;
@@ -174,11 +191,11 @@ async function poll(id, misses=0){
     $('#meter').style.width=`${35+Math.max(0,state.progress)*65}%`;$('#progressText').textContent=state.message;
     if(state.status==='complete') return render(id,state.result);
     if(state.status==='failed'){localStorage.removeItem(jobKey);return showError(state.message);}
-    setTimeout(()=>poll(id,misses),1000);
-  }catch(e){showError(e.message);}
+    pollTimer=setTimeout(()=>poll(id),1000);
+  }catch(e){localStorage.removeItem(jobKey);showError(e.message);}
 }
 function showError(message){ $('#progressText').classList.add('error');$('#progressText').textContent=message;$('#retry').classList.remove('hidden'); }
-$('#retry').onclick = () => { localStorage.removeItem(jobKey); if (!file) return location.reload(); $('#progressStep').classList.add('hidden'); $('#markStep').classList.remove('hidden'); $('#settings').classList.remove('hidden'); };
+$('#retry').onclick = () => { clearTimeout(pollTimer); reconnecting=null; localStorage.removeItem(jobKey); if (!file) return location.reload(); $('#progressStep').classList.add('hidden'); $('#markStep').classList.remove('hidden'); $('#settings').classList.remove('hidden'); };
 const labels={elbow_angle_at_release_deg:'Elbow at release',set_point_elbow_angle_deg:'Set-point elbow',upper_arm_elevation_deg:'Upper-arm elevation',wrist_over_elbow_pct_shoulder_width:'Wrist / elbow offset',release_height_body_ratio:'Release height ratio',follow_through_extension_deg:'Follow-through',release_angle_2d_deg:'2D launch angle'};
 Object.assign(labels,{visible_players:'Players visible at release',separation_torso:'Projected separation at release',contest_clearance_torso:'Defender hand / release clearance',separation_change_torso:'Separation change before release',defender_selection_margin_torso:'Defender selection margin',separation:'Release separation',contest_clearance:'Contest clearance'});
 labels.visible_hand_clearance_torso='Visible hand clearance (other hand unknown)';

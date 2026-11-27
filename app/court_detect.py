@@ -35,6 +35,7 @@ No learned model is involved; the only inputs are the frame and the court standa
 from __future__ import annotations
 
 import itertools
+import logging
 import math
 import multiprocessing
 import os
@@ -923,6 +924,8 @@ class ClipCalibration:
             self.pool = multiprocessing.get_context("spawn").Pool(workers or clip_workers(), _worker_init)
         except Exception as exc:  # noqa: BLE001 - calibration is optional; the analysis goes on without it
             self.pool, self.error, self.reader = None, f"{type(exc).__name__}: {exc}", None
+            logging.warning("Court calibration workers could not start for %s; continuing without it",
+                            input_path, exc_info=True)
             return
         self.reader = threading.Thread(target=self._read, args=(str(input_path),), name="ballform-court-frames",
                                        daemon=True)
@@ -943,6 +946,8 @@ class ClipCalibration:
                         self.pending[frame_no] = self.pool.apply_async(_propose_frame, (small, self.standard, frame_no))
         except Exception as exc:  # noqa: BLE001 - e.g. the pool was closed under it
             self.error = f"{type(exc).__name__}: {exc}"
+            if not self.stopped.is_set():  # a pool closed by finish() is expected
+                logging.warning("Court calibration stopped reading %s at frame %d", path, frame_no, exc_info=True)
         finally:
             capture.release()
 
@@ -957,6 +962,7 @@ class ClipCalibration:
                         done[frame_no] = result.get()
                     except Exception as exc:  # noqa: BLE001 - one failed frame does not end the clip
                         done[frame_no], self.error = None, f"{type(exc).__name__}: {exc}"
+                        logging.warning("Court fit failed on frame %d", frame_no, exc_info=True)
             proposals = [done[f] for f in sorted(done) if done[f] is not None]
             reading = self.reader is not None and self.reader.is_alive()
             if (not reading and len(done) == len(self.pending)) or time.perf_counter() >= deadline:

@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import queue
 import secrets
 import threading
 import uuid
@@ -12,12 +13,12 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from app import court_map
+from app import cleanup, court_map
 from app.analyzer import ROOT, analyze_video, preload_game_models
 from app.client_report import build_client_report
 from app.court import STANDARDS, parse_landmarks
@@ -40,7 +41,9 @@ def _preload() -> None:
 async def lifespan(_app: FastAPI):
     if os.environ.get("BALLFORM_PRELOAD", "1") != "0":
         threading.Thread(target=_preload, name="ballform-preload", daemon=True).start()
+    threading.Thread(target=_cleanup, name="ballform-cleanup", daemon=True).start()
     yield
+    STOPPING.set()
 
 
 app = FastAPI(title="Ballform", version="0.1.0", lifespan=lifespan)
@@ -49,6 +52,15 @@ JOBS_DIR.mkdir(parents=True, exist_ok=True)
 STATE: dict[str, dict] = {}
 LOCK = threading.Lock()
 ANALYSIS_LOCK = threading.Lock()
+# Analyses run one at a time, in submission order, on their own thread, so a queued job
+# never holds one of the request threads that answer status polls and downloads.
+JOB_QUEUE: queue.Queue = queue.Queue()
+WAITING: list[str] = []  # queued job ids, next to run first
+RUNNING: list[str] = []  # the job being analyzed, if any
+WORKER: list[threading.Thread] = []
+STOPPING = threading.Event()  # set when the server shuts down; the analysis thread dies with the process
+ERROR_FILE = "error.json"  # why a job failed, kept so the reason survives a restart
+INTERRUPTED = "The server restarted before this analysis finished. Upload the clip again."
 ACCESS_TOKEN = os.environ.get("BALLFORM_ACCESS_TOKEN", "")
 MAX_BYTES = 750 * 1024 * 1024
 MAX_FRAME_BYTES = 40 * 1024 * 1024
@@ -58,6 +70,56 @@ ALLOWED = {".mp4", ".mov", ".m4v", ".avi", ".webm"}
 def _update(job_id: str, **values) -> None:
     with LOCK:
         STATE.setdefault(job_id, {}).update(values)
+
+
+def _submit(job_id: str, *args, **kwargs) -> None:
+    """Queue an analysis for the worker thread."""
+    with LOCK:
+        WAITING.append(job_id)
+        JOB_QUEUE.put((job_id, args, kwargs))  # under the lock, so both orders agree
+        if not WORKER or not WORKER[0].is_alive():
+            WORKER[:] = [threading.Thread(target=_work, name="ballform-analysis", daemon=True)]
+            WORKER[0].start()
+
+
+def _work() -> None:
+    while True:
+        job_id, args, kwargs = JOB_QUEUE.get()
+        if STOPPING.is_set():  # do not start an analysis the shutdown is about to kill
+            with LOCK:
+                WAITING.remove(job_id)
+            JOB_QUEUE.task_done()
+            continue
+        with LOCK:
+            WAITING.remove(job_id)
+            RUNNING[:] = [job_id]
+        try:
+            _run(job_id, *args, **kwargs)
+        except Exception as exc:  # _run reports its own failures; this keeps the worker alive regardless
+            logging.getLogger("uvicorn.error").exception("Analysis job %s failed outside the analysis", job_id)
+            _update(job_id, status="failed", message=str(exc) or type(exc).__name__, error=type(exc).__name__)
+        finally:
+            with LOCK:
+                RUNNING.clear()
+            JOB_QUEUE.task_done()
+        _cleanup()
+
+
+def _cleanup() -> None:
+    """Apply the BALLFORM_JOBS_* cleanup policy, if one is set. Without it nothing is deleted."""
+    try:
+        policy = cleanup.policy_from_env()
+        if policy is None:
+            return
+        with LOCK:
+            active = {*WAITING, *RUNNING}
+        report = cleanup.clean(JOBS_DIR, ROOT / "eval", policy, keep=active, delete=True)
+        if report.removed:
+            logging.getLogger("uvicorn.error").info(
+                "Job cleanup removed %d job(s), %.1f MB: %s", len(report.removed),
+                sum(job.size for job in report.removed) / 1e6, ", ".join(job.job_id for job in report.removed))
+    except Exception:
+        logging.getLogger("uvicorn.error").exception("Job cleanup failed; nothing more was deleted")
 
 
 def _run(job_id: str, input_path: Path, rim: tuple[float, float, float, float] | None,
@@ -95,8 +157,20 @@ def _run(job_id: str, input_path: Path, rim: tuple[float, float, float, float] |
             settings_path.write_text(json.dumps({**settings, "court_landmarks": found}))
         _update(job_id, status="complete", progress=1.0, message="Complete", result=result)
     except Exception as exc:
+        if STOPPING.is_set():
+            # Thread pools and models go away under a running analysis at shutdown; that is not
+            # the clip's fault, so no failure is saved and a restart reports it as interrupted.
+            logging.getLogger("uvicorn.error").warning("Analysis job %s was interrupted by the server stopping",
+                                                       job_id, exc_info=True)
+            _update(job_id, status="failed", message=INTERRUPTED, error="Interrupted")
+            return
         logging.getLogger("uvicorn.error").exception("Analysis job %s failed", job_id)
-        _update(job_id, status="failed", message=str(exc) or type(exc).__name__, error=type(exc).__name__)
+        failure = {"message": str(exc) or type(exc).__name__, "error": type(exc).__name__}
+        _update(job_id, status="failed", **failure)
+        try:
+            (input_path.parent / ERROR_FILE).write_text(json.dumps(failure))
+        except OSError:
+            logging.getLogger("uvicorn.error").exception("Could not save the failure of job %s", job_id)
 
 
 @app.middleware("http")
@@ -118,7 +192,7 @@ def index() -> FileResponse:
 
 
 @app.post("/api/jobs", status_code=202)
-async def create_job(background: BackgroundTasks, video: UploadFile = File(...), rim: str | None = Form(None),
+async def create_job(video: UploadFile = File(...), rim: str | None = Form(None),
                      mode: str = Form("form"), handedness: str = Form("right"),
                      camera: str = Form("courtside"), court: str | None = Form(None),
                      rim_frame: str | None = Form(None), rim_time_s: str | None = Form(None),
@@ -208,13 +282,13 @@ async def create_job(background: BackgroundTasks, video: UploadFile = File(...),
     _update(job_id, status="queued", progress=0.0, message="Queued",
             pose_model_requested=pose_model if mode == "one_on_one" else None)
     if anchor_frame is None and anchor_time is None:
-        background.add_task(_run, job_id, input_path, rim_box, mode, handedness, camera, court_polygon,
-                            pose_model=pose_model, court_landmarks=landmarks, auto_court=auto_court,
-                            court_standard=court_standard)
+        _submit(job_id, input_path, rim_box, mode, handedness, camera, court_polygon,
+                pose_model=pose_model, court_landmarks=landmarks, auto_court=auto_court,
+                court_standard=court_standard)
     else:
-        background.add_task(_run, job_id, input_path, rim_box, mode, handedness, camera, court_polygon,
-                            rim_frame=anchor_frame, rim_time_s=anchor_time, pose_model=pose_model,
-                            court_landmarks=landmarks, auto_court=auto_court, court_standard=court_standard)
+        _submit(job_id, input_path, rim_box, mode, handedness, camera, court_polygon,
+                rim_frame=anchor_frame, rim_time_s=anchor_time, pose_model=pose_model,
+                court_landmarks=landmarks, auto_court=auto_court, court_standard=court_standard)
     return {"job_id": job_id, "pose_model_requested": pose_model if mode == "one_on_one" else None}
 
 
@@ -239,12 +313,35 @@ async def detect_court(frame: UploadFile = File(...), standard: str = Form("nba"
 def get_job(job_id: str) -> dict:
     if not job_id.isalnum():
         raise HTTPException(404, "Job not found")
-    if job_id not in STATE:
-        result_path = JOBS_DIR / job_id / "result.json"
-        if result_path.exists():
-            return {"status": "complete", "progress": 1, "result": json.loads(result_path.read_text())}
+    with LOCK:
+        state = dict(STATE[job_id]) if job_id in STATE else None
+        ahead = WAITING.index(job_id) + len(RUNNING) if job_id in WAITING else 0
+    if state is None:
+        return _stored_job(job_id)
+    # How many analyses run before this one: 0 once it is this job's turn.
+    state["queue_position"] = ahead
+    if ahead:
+        state["message"] = f"Queued: {ahead} {'analysis' if ahead == 1 else 'analyses'} ahead of this one"
+    return state
+
+
+def _stored_job(job_id: str) -> dict:
+    """A job this process has no memory of (the server was restarted), from its folder."""
+    directory = JOBS_DIR / job_id
+    result_path = directory / "result.json"
+    if result_path.exists():
+        return {"status": "complete", "progress": 1, "result": json.loads(result_path.read_text())}
+    if not directory.is_dir():
         raise HTTPException(404, "Job not found")
-    return STATE[job_id]
+    try:
+        failure = json.loads((directory / ERROR_FILE).read_text())
+        return {"status": "failed", "progress": 0, "message": str(failure["message"]), "error": str(failure["error"])}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError):
+        logging.getLogger("uvicorn.error").exception("Could not read the saved failure of job %s", job_id)
+    # Uploaded but neither finished nor failed: it was queued or running when the server stopped.
+    return {"status": "failed", "progress": 0, "message": INTERRUPTED, "error": "Interrupted"}
 
 
 @app.get("/api/jobs/{job_id}/video")
