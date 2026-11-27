@@ -332,3 +332,185 @@ def test_rim_track_gaps_are_bridged_up_to_half_a_second_within_a_shot():
     assert 115 not in bridged and _rim_at(bridged, 115) is None  # a cut falls in the gap
     assert rim == {0: box, 25: moved, 100: box, 120: box, 200: box}  # the input is left alone
     assert bridge_rim_gaps(box, 60.) == box and bridge_rim_gaps(None, 60.) is None
+
+
+def flight(fps, frames, x0=.28, y0=.20, vx=.37, vy=-.70, gravity=1.1, radius=.011):
+    """A ball let go at (x0, y0), in frame heights per second, on a 16:9 frame."""
+    return [Detection(f, f / fps, x0 + vx * f / fps, y0 + vy * f / fps + gravity / 2 * (f / fps) ** 2, .7, radius)
+            for f in frames]
+
+
+@pytest.mark.parametrize("fps", [30, 60])
+def test_launch_angle_is_the_climb_at_release_not_the_mean_over_the_window(fps):
+    from app.scoring import _trajectory_release_angle
+    import math
+    # U3A (phone, side-on free throws): the ball leaves at about 45 degrees in the image; a
+    # straight line through its first 0.3 s read 31-35 because gravity slows the climb.
+    track = flight(fps, range(0, fps))
+    true = math.degrees(math.atan2(.70, .37 * 16 / 9))
+    assert _trajectory_release_angle(track, 0, fps, 16 / 9) == pytest.approx(true, abs=.5)
+    # Three points cannot carry a curve: the straight line is kept.
+    assert _trajectory_release_angle(track[:3], 0, fps, 16 / 9) < true
+
+
+def test_arc_whose_top_is_above_the_frame_is_still_a_shot():
+    # U3A_b at 12.3 s: the ball leaves the top of a 720p frame for 0.4 s, longer than a gap
+    # in the track is bridged, and comes back down toward the hoop.
+    fps = 30
+    seen = [b for b in flight(fps, range(0, 46)) if b.y > .02]
+    hole = [b.frame for b in flight(fps, range(0, 46)) if b.y <= .02]
+    assert len(hole) / fps > .35
+    shots = analyze_shots(seen, [], fps, None, aspect_ratio=16 / 9)
+    assert len(shots) == 1
+    assert shots[0].end_s > hole[-1] / fps  # the descent after the hole belongs to the shot
+    assert "left the top of the frame and came back down" in shots[0].evidence[0]
+    # A camera that follows play loses the ball off the top for other reasons.
+    from app.scoring import arc_apexes
+    assert arc_apexes(seen, [], fps, game_mode=True, aspect_ratio=16 / 9) == []
+
+
+def test_ball_leaving_the_top_of_the_frame_for_good_is_a_shot_with_no_descent():
+    # FSa: the hoop is out of frame, so the ball goes up out of the top and never returns.
+    fps = 30
+    seen = [b for b in flight(fps, range(0, 12)) if b.y > .02]
+    shots = analyze_shots(seen, [], fps, None, aspect_ratio=16 / 9)
+    assert len(shots) == 1 and shots[0].outcome == "unknown"
+    assert "its descent was not seen" in shots[0].evidence[0]
+
+
+def test_ball_lost_in_the_middle_of_the_frame_is_not_an_arc():
+    # The same rising ball lost half way up (hidden, or the detector dropping it) has not
+    # left the frame: nothing says where it went.
+    fps = 30
+    seen = [b for b in flight(fps, range(0, 12), y0=.6) if b.y > .42]
+    assert analyze_shots(seen, [], fps, None, aspect_ratio=16 / 9) == []
+
+
+def test_a_different_ball_after_the_hole_does_not_extend_the_arc():
+    # After the ball leaves the top, a detection far from where its sideways speed carries
+    # it is something else; the shot ends where the ball left.
+    fps = 30
+    seen = [b for b in flight(fps, range(0, 12)) if b.y > .02]
+    other = [Detection(f, f / fps, .9, .05 + .02 * (f - 24), .7, .011) for f in range(24, 34)]
+    shots = analyze_shots(seen + other, [], fps, None, aspect_ratio=16 / 9)
+    assert len(shots) == 1 and shots[0].end_s == pytest.approx(seen[-1].time_s, abs=.01)
+
+
+def test_form_mode_adds_the_shot_only_the_arm_shows():
+    from test_form_match import FPS, shooter
+    from app.scoring import add_pose_reps
+    # qU4, HAz: the ball was never tracked in flight, so no arc and no rep, though the arm
+    # was in plain view.
+    poses = shooter()
+    shots = add_pose_reps([], poses, FPS)
+    assert len(shots) == 1 and shots[0].number == 1
+    assert 1.4 < shots[0].release_s < 1.7 and shots[0].outcome == "unknown"
+    assert shots[0].metrics["elbow_angle_at_release_deg"] > 140
+    assert shots[0].metrics["release_angle_2d_deg"] is None
+    assert "shooting arm" in shots[0].evidence[0]
+    assert add_pose_reps([], poses, FPS, handedness="left") == []
+
+
+def test_arm_release_is_not_a_second_shot_when_the_arc_was_found():
+    from test_form_match import FPS, shooter
+    from app.models import ShotResult
+    from app.scoring import add_pose_reps
+    poses = shooter()
+    arm = add_pose_reps([], poses, FPS)[0].release_s
+
+    def arc(release, evidence):
+        return ShotResult(1, release, release, release + 1., "made", .8, ["Ball arc detected", evidence],
+                          {"release_angle_2d_deg": 47.0, "elbow_angle_at_release_deg": 100.0})
+    seen = arc(arm + .06, "Release time estimated from visible shooting-hand/ball proximity")
+    assert add_pose_reps([seen], poses, FPS) == [seen]
+    assert seen.release_s == arm + .06 and seen.metrics["elbow_angle_at_release_deg"] == 100.0
+    # The arc was picked up 0.4 s into its flight with no hand contact: its release is the arm's.
+    late = arc(arm + .4, "Release contact unavailable: timestamp uses the start of the visible arc and may precede or follow actual release")
+    assert add_pose_reps([late], poses, FPS) == [late]
+    assert late.release_s == arm and late.outcome == "made"
+    assert late.metrics["release_angle_2d_deg"] == 47.0 and late.metrics["elbow_angle_at_release_deg"] > 140
+    assert not any("Release contact unavailable" in item for item in late.evidence)
+
+
+def test_arcs_the_shooter_did_not_throw_are_not_shots():
+    from test_form_match import FPS, shooter
+    from app.models import ShotResult
+    from app.scoring import add_pose_reps
+    poses = shooter()
+    arm = add_pose_reps([], poses, FPS)[0].release_s
+
+    def arc(release, evidence):
+        return ShotResult(1, release, release, release + .5, "unknown", 0., ["Ball arc detected", evidence], {})
+    contact = "Release time estimated from visible shooting-hand/ball proximity"
+    unseen = "Release contact unavailable: timestamp uses the start of the visible arc and may precede or follow actual release"
+    # HAz: a dribble before the free throw leaves the hand below the shoulder; the rebounder's
+    # pass back and a bounce off the rim leave no hand at all.
+    dribble, pass_back = arc(.3, contact), arc(arm + 1.6, unseen)
+    kept = add_pose_reps([dribble, pass_back], poses, FPS)
+    assert [s.release_s for s in kept] == [arm] and kept[0].number == 1
+    # With no pose at the arc nothing says it is not a shot.
+    off_camera = arc(20., unseen)
+    assert off_camera in add_pose_reps([off_camera], poses, FPS)
+    # Nor with the shooting arm hidden.
+    hidden = [type(p)(p.frame, p.time_s, {k: (v[0], v[1], .1) if "wrist" in k else v for k, v in p.landmarks.items()})
+              for p in poses]
+    assert dribble in add_pose_reps([dribble], hidden, FPS)
+
+
+def standing(frames, fps, wrist=(.28, .20), visible=.9):
+    """A right-hander facing right on a 16:9 frame: shoulders at y .30, hips at .50 (torso .2)."""
+    return [PoseFrame(f, f / fps, {
+        "left_shoulder": (.25, .30, .9), "right_shoulder": (.26, .30, .9), "left_hip": (.25, .50, .9),
+        "right_hip": (.26, .50, .9), "right_elbow": (.27, .25, visible), "right_wrist": (*wrist, visible),
+        "nose": (.27, .25, .9), "left_knee": (.25, .65, .9), "right_knee": (.26, .65, .9),
+        "left_ankle": (.25, .80, .9), "right_ankle": (.26, .80, .9)}) for f in frames]
+
+
+def test_release_is_the_last_frame_the_ball_is_within_the_hands_reach():
+    # U3A with the basketball detector: the ball is followed while it is held, a radius from
+    # the wrist, and the contact used to end as it rolled up the fingers, 0.09-0.16 s early.
+    fps = 30
+    held = [Detection(f, f / fps, .28, .20 - .002 * (f + 6), .8, .011) for f in range(-6, 0)]
+    track = held + flight(fps, range(0, fps), y0=.188)
+    track = [Detection(b.frame + 6, (b.frame + 6) / fps, b.x, b.y, b.confidence, b.radius) for b in track]
+    shots = analyze_shots(track, standing(range(0, 40), fps), fps, None, aspect_ratio=16 / 9)
+    assert len(shots) == 1
+    # In the hand's reach (2.6 ball radii of the wrist) for one more frame after the launch.
+    assert shots[0].release_s == pytest.approx(7 / fps, abs=.04)
+    assert any("shooting-hand/ball proximity" in item for item in shots[0].evidence)
+
+
+def test_ball_dipped_at_the_set_point_is_not_a_shot():
+    # qU4: lifted to the set point and dipped before the push, the held ball makes a small arc.
+    fps = 30
+    dip = [Detection(f, f / fps, .28, .19 + .0004 * (f - 10) ** 2, .8, .011) for f in range(0, 21)]
+    assert analyze_shots(dip, standing(range(0, 21), fps, wrist=(.28, .22)), fps, None, aspect_ratio=16 / 9) == []
+    # Without a pose nobody can say how far a torso is, and the arc stands as before.
+    assert len(analyze_shots(dip, [], fps, None, aspect_ratio=16 / 9)) == 1
+
+
+def test_unseen_release_is_where_the_ball_climbs_fastest():
+    from app.scoring import add_pose_reps
+    # 73m, from behind: the arm is hidden and the ball is followed while it is lifted. The
+    # release used to be the start of the track, up to a second early.
+    fps = 30
+    lift = [Detection(f, f / fps, .28, .40 - .004 * f, .8, .011) for f in range(0, 30)]
+    thrown = flight(fps, range(0, fps), y0=.28)
+    track = lift + [Detection(b.frame + 30, (b.frame + 30) / fps, b.x, b.y, b.confidence, b.radius) for b in thrown]
+    poses = standing(range(0, 60), fps, visible=.1)
+    shots = analyze_shots(track, poses, fps, None, aspect_ratio=16 / 9)
+    assert len(shots) == 1 and shots[0].release_s == pytest.approx(1.0, abs=.07)
+    assert any("climbs fastest" in item for item in shots[0].evidence)
+    assert add_pose_reps(shots, poses, fps, 16 / 9) == shots  # arm hidden: nothing says it is not a shot
+
+
+def test_bounce_off_the_floor_is_not_a_shot():
+    from app.scoring import add_pose_reps
+    # tqx: the shooter dribbles in with the arm hidden; the ball coming up off the floor is an
+    # arc that starts far below the shoulders.
+    fps = 30
+    bounce = flight(fps, range(0, fps), x0=.3, y0=.85, vy=-1.75, gravity=2.5)  # up to head height
+    poses = standing(range(0, 30), fps, visible=.1)
+    shots = analyze_shots(bounce, poses, fps, None, aspect_ratio=16 / 9)
+    assert len(shots) == 1
+    assert add_pose_reps(shots, poses, fps, 16 / 9) == []

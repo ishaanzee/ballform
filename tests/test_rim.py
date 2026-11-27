@@ -305,3 +305,20 @@ def test_only_fixed_camera_profiles_fill_a_static_hoop(monkeypatch, tmp_path):
         with pytest.raises(Stop):
             analyzer.score_clip(inputs, None, tmp_path / "input.mp4")
     assert seen == {"moving": None, "elevated": 25, "courtside": 25}
+
+
+def test_single_shooter_hoop_must_be_one_the_ball_comes_down_onto():
+    # U3A: the only "hoop" the detector found on an outdoor court was a floodlight bar on a
+    # pole; the ball flew past above it, rising. Scored against it, a miss can read as a make.
+    frames = range(60)
+    lamp = {f: [rim(.35)] for f in frames}
+    rising_past = {f: (.30 + .004 * (f - 20), .28 - .012 * (f - 20), .8) for f in range(20, 40)}
+    rims, stats = track_detected_rims(lamp, [], balls=rising_past, needs_ball=True)
+    assert rims == {} and stats["hoops_without_ball"] == 1
+    assert len(track_detected_rims(lamp, [], balls=rising_past)[0]) == 60  # game mode is unchanged
+    dropping_on = {f: (.365, .05 + .012 * (f - 20), .8) for f in range(20, 40)}
+    assert len(track_detected_rims(lamp, [], balls=dropping_on, needs_ball=True)[0]) == 60
+    assert track_detected_rims(lamp, [], balls=None, needs_ball=True)[0] == {}
+    # A shot at a hoop further on falls from its apex high over the lamp: not an arrival at it.
+    falling_over = {f: (.365, .05 + .005 * (f - 20), .8) for f in range(20, 40)}
+    assert track_detected_rims(lamp, [], balls=falling_over, needs_ball=True)[0] == {}

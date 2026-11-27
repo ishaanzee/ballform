@@ -24,7 +24,7 @@ The numbers are review signals, not a scouting department in a box. Compare clip
 - **Court calibration** maps the floor so distances, zones and spacing come out in feet. On broadcast footage it is found automatically from the whole clip; you can also mark or adjust the court landmarks yourself.
 - **Ball flight** in feet for jump shots on a calibrated court: release height, top of the arc, entry angle, and whether the shot came down short or long of the rim's centre.
 - **Court map**: with a calibrated court, a top-down view beside the review video shows where every tracked player is on the floor, moving with the video.
-- **Form mode** reports 2D release timing, launch angle, elbow angle and upper-arm elevation for comparing your own reps.
+- **Form mode** reports 2D release timing, launch angle, elbow angle and upper-arm elevation for comparing your own reps. A shot is found from the ball's arc or, when the ball is lost, from the shooting arm alone.
 - **Free-throw player match** measures your free throws from a side-on clip, finds which of 27 NBA players' free-throw form is closest and says what to change to look more like one of them. It describes resemblance, not quality.
 - **Annotated review video** with tracking, court lines and a pulse on makes.
 
@@ -90,6 +90,7 @@ Deeper write-ups, with the measurements behind them:
 - [Performance](docs/performance.md): model backends, pipelining, review video encoding, timings
 - [Cameras and clips](docs/cameras-and-clips.md): profiles, rim detection, make classifier
 - [Free-throw player match](docs/form-match.md): filming, measurements, player templates, matching, limits
+- [Form mode validation](docs/form-validation.md): what form mode and the player match found on 15 public single-shooter clips, what was fixed, what still fails, filming advice
 
 ## limits
 
