@@ -131,33 +131,53 @@ def _reps(series: Series) -> list[tuple[int, float, int]]:
             continue
         # Straightest while raised, then most folded before that. An arm hanging straight
         # before the lift must not be taken for the release.
-        up = series.between(t[start], min(t[end], t[start] + 0.6))
-        if not np.isfinite(series.elbow[up]).any():
+        rep = _push(series, start, series.between(t[start], min(t[end], t[start] + 0.6)))
+        if rep is None and t[end] - t[start] > 0.6:
+            # A shooter who holds the ball in front of the face before the push (qU4: over a
+            # second at the set point) has the wrist above the nose long before the release.
+            # The push is then the first time in the raise that the elbow, folded within the
+            # last LOOKBACK_S, has opened to a release.
+            for i in range(start, end + 1):
+                back = series.elbow[series.between(t[i] - LOOKBACK_S, t[i])]
+                if series.elbow[i] >= MIN_RELEASE_ELBOW and np.isfinite(back).any() and np.nanmin(back) <= series.elbow[i] - MIN_EXTENSION:
+                    rep = _push(series, start, series.between(t[i], min(t[end], t[i] + 0.2)))
+                    break
+        if rep is None:
             continue
-        top = int(up[np.nanargmax(series.elbow[up])])
-        # The set point is the fold the extension starts from: walk back from the release
-        # until the elbow opens again or the wrist is back below the shoulder. The elbow is
-        # also folded while the ball is held at the waist, and some shooters fold it further
-        # all the way up from there; neither is the set point.
-        low, first = top, int(series.between(t[start] - LOOKBACK_S, t[top])[0])
-        for i in range(top - 1, first - 1, -1):
-            if series.wrist_over_shoulder[i] < 0:
-                break
-            if series.elbow[i] < series.elbow[low]:
-                low = i
-            elif series.elbow[i] > series.elbow[low] + REOPEN_DEG:
-                break
-        lo, hi = series.elbow[low], series.elbow[top]
-        if hi < MIN_RELEASE_ELBOW or hi - lo < MIN_EXTENSION:
-            continue
-        release = _crossing(t, series.elbow, low, top, lo + 0.9 * (hi - lo))
+        low, release = rep
         if reps and release - reps[-1][1] < 1.0:
             continue
         reps.append((low, release, end))
     return reps
 
 
-def _signature(series: Series, low: int, release: float, end: int, handedness: str) -> dict:
+def _push(series: Series, start: int, up: np.ndarray) -> tuple[int, float] | None:
+    """(set-point frame index, release time) of the push whose straightest arm is among the
+    frames ``up`` of a raise that began at frame ``start``, or None when there is none."""
+    t = series.t
+    if not len(up) or not np.isfinite(series.elbow[up]).any():
+        return None
+    top = int(up[np.nanargmax(series.elbow[up])])
+    # The set point is the fold the extension starts from: walk back from the release
+    # until the elbow opens again or the wrist is back below the shoulder. The elbow is
+    # also folded while the ball is held at the waist, and some shooters fold it further
+    # all the way up from there; neither is the set point.
+    low, first = top, int(series.between(t[start] - LOOKBACK_S, t[top])[0])
+    for i in range(top - 1, first - 1, -1):
+        if series.wrist_over_shoulder[i] < 0:
+            break
+        if series.elbow[i] < series.elbow[low]:
+            low = i
+        elif series.elbow[i] > series.elbow[low] + REOPEN_DEG:
+            break
+    lo, hi = series.elbow[low], series.elbow[top]
+    if hi < MIN_RELEASE_ELBOW or hi - lo < MIN_EXTENSION:
+        return None
+    return low, _crossing(t, series.elbow, low, top, lo + 0.9 * (hi - lo))
+
+
+def _signature(series: Series, low: int, release: float, end: int, handedness: str,
+               min_extend_s: float = MIN_EXTEND_S) -> dict:
     t = series.t
     after = series.between(release, release + 0.25)
     lift = series.between(t[low] - 0.1, release + 0.25)
@@ -200,7 +220,7 @@ def _signature(series: Series, low: int, release: float, end: int, handedness: s
     # on legs that are not folded, and keeps the arm up for a moment after the release.
     lean, knee = values["trunk_lean_deg"], values["knee_bend_deg"]
     if (lean is None or abs(lean) > MAX_LEAN_DEG or knee is None or knee < MIN_KNEE_DEG
-            or t[end] - release < MIN_RAISED_S or values["extend_time_s"] < MIN_EXTEND_S):
+            or t[end] - release < MIN_RAISED_S or values["extend_time_s"] < min_extend_s):
         return {}
     features = {k: round(float(v), 3) if v is not None and math.isfinite(v) else None for k, v in values.items()}
     # Seen from the shooter's right when facing image-right. The far arm passes behind the
@@ -260,12 +280,14 @@ def _placement(series: Series, release: float, facing: float) -> dict | None:
 
 
 def shot_signatures(poses: Sequence[PoseFrame], aspect_ratio: float = 1.0, handedness: str = "right",
-                    tilt_deg: float = 0.0) -> list[dict]:
+                    tilt_deg: float = 0.0, min_extend_s: float = MIN_EXTEND_S) -> list[dict]:
     """One signature per set shot found in a single shooter's poses, in time order.
-    ``tilt_deg`` is how far the scene's vertical leans to the right in the image."""
+    ``tilt_deg`` is how far the scene's vertical leans to the right in the image. A rep whose
+    elbow opens from 10% to 90% of its extension in under ``min_extend_s`` is dropped as a pose
+    jump."""
     if handedness not in {"left", "right"}:
         raise ValueError("handedness must be left or right")
     if len(poses) < 5:
         return []
     series = Series(poses, aspect_ratio, handedness, tilt_deg)
-    return [s for s in (_signature(series, *rep, handedness) for rep in _reps(series)) if s]
+    return [s for s in (_signature(series, *rep, handedness, min_extend_s) for rep in _reps(series)) if s]

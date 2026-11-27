@@ -10,7 +10,7 @@ Form-match mode measures your free throws from a side-on clip, finds the NBA pla
 
 ## what is measured
 
-`app/form_signature.py` finds each free throw from the shooting arm alone: the wrist rises above the nose while the elbow opens from its most folded angle with the wrist above the shoulder (the set point) to its straightest (the release). No ball or rim is needed, so the same code measures a phone clip and a broadcast crop.
+`app/form_signature.py` finds each free throw from the shooting arm alone: the wrist rises above the nose while the elbow opens from its most folded angle with the wrist above the shoulder (the set point) to its straightest (the release). No ball or rim is needed, so the same code measures a phone clip and a broadcast crop. A shooter who holds the ball in front of the face for more than 0.6 s before the push is found from the first time in that raise the elbow, folded within the last 0.7 s, opens to a release.
 
 | measurement | meaning |
 |---|---|

@@ -51,5 +51,5 @@ You can experiment with other local Ultralytics checkpoints:
 export BALLFORM_YOLO_MODEL=/path/to/model.pt
 ```
 
-The replacement ball model needs COCO class 32 (`sports ball`). A bigger generic checkpoint is not automatically better on NBA broadcasts or pickup footage, so compare its annotated output before trusting it.
+Form mode reads the ball and the rim from the basketball detector as game mode does; `BALLFORM_YOLO_MODEL` puts it back on a generic checkpoint with a rim sampled from 15 frames, which is also the fallback when the detector cannot be loaded. The replacement ball model needs COCO class 32 (`sports ball`). A bigger generic checkpoint is not automatically better on NBA broadcasts or pickup footage, so compare its annotated output before trusting it.
 

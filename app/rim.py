@@ -203,6 +203,32 @@ def _ball_visits(track: list[tuple[int, float, RimBox]], balls: dict[int, tuple[
     return visits
 
 
+def _ball_arrivals(track: list[tuple[int, float, RimBox]], balls: dict[int, tuple[float, float, float]],
+                   frames: list[int], aspect: float, step: int = 1) -> int:
+    """Frames whose confident ball is falling at the hoop itself: within a rim width above or
+    below the ring and two rim widths to either side.
+
+    Stricter than _ball_visits, which also counts a ball up to four rim widths above: a shot
+    at another hoop, falling from its apex, passes that high over anything hoop-like between
+    the shooter and the basket (the floodlight on U3A collected visits from all nine free
+    throws). A shot at this hoop, made or missed off the rim, comes down to the ring.
+    """
+    entries = {frame: box for frame, _, box in track}
+    known = sorted(entries)
+    arrivals = 0
+    for frame in frames:
+        ball = balls.get(frame)
+        previous = balls.get(frame - step) or balls.get(frame - 2)
+        if ball is None or previous is None or ball[2] < BALL_VISIT_CONFIDENCE:
+            continue
+        x, y, w, h = entries[min(known, key=lambda f: abs(f - frame))]
+        rim_width_y = max(w * aspect, 1e-9)
+        dx = (ball[0] - (x + w / 2)) / max(w, 1e-9)
+        dy = (ball[1] - (y + h / 2)) / rim_width_y
+        arrivals += abs(dx) <= 2 and abs(dy) <= 1 and (ball[1] - previous[1]) / rim_width_y >= .05
+    return arrivals
+
+
 def _confidence(track: list[tuple[int, float, RimBox]]) -> float:
     return sum(conf for _, conf, _ in track)
 
@@ -253,7 +279,8 @@ def _static_hoop(dominant: list[tuple[int, float, RimBox]], tracks: list[list[tu
 def track_detected_rims(detections: dict[int, list], cuts: list[int], step: int = 1,
                         max_gap_frames: int = 15, balls: dict[int, tuple[float, float, float]] | None = None,
                         aspect: float = 16 / 9, follows_play: bool = False,
-                        static_hoop_frames: int | None = None) -> tuple[dict[int, RimBox], dict]:
+                        static_hoop_frames: int | None = None, needs_ball: bool = False
+                        ) -> tuple[dict[int, RimBox], dict]:
     """Link per-frame rim detections into hoops and keep the dominant hoop per camera segment.
 
     detections: {source frame: [(confidence, normalized xyxy), ...]}. Within a
@@ -274,6 +301,11 @@ def track_detected_rims(detections: dict[int, list], cuts: list[int], step: int 
     With ``static_hoop_frames`` (a fixed camera) a hoop of play seen steadily on at least
     that many source frames also fills the segment's frames its track missed with its
     median box (see _static_hoop).
+    With ``needs_ball`` (one shooter, as in form mode) the hoop is the steady one the ball
+    is seen falling at (_ball_arrivals), and there is none without that: the detector also boxes hoop-like things
+    nobody shoots at (a floodlight bar on a pole behind an outdoor court, U3A; another
+    court's backboard), and scoring against one of those can call a make that never
+    happened. Without such a hoop the segment has no rim and outcomes stay unknown.
     """
     frames = sorted(detections)
     edges = [-math.inf, *sorted(cuts), math.inf]
@@ -328,6 +360,14 @@ def track_detected_rims(detections: dict[int, list], cuts: list[int], step: int 
                 dominant = max(steady, key=lambda track: (visits[id(track)], _confidence(track)))
         if len(dominant) < 3:
             continue
+        if needs_ball:
+            span = [f for f in balls or {} if start <= f < end]
+            arrivals = {id(track): _ball_arrivals(track, balls or {}, span, aspect, step) for track in steady}
+            # The hoop the shots arrive at, which need not be the one the detector is surest of.
+            dominant = max(steady, key=lambda track: (arrivals[id(track)], track is dominant), default=dominant)
+            if arrivals.get(id(dominant), 0) < BALL_VISITS_TO_PICK_HOOP:
+                stats["hoops_without_ball"] = stats.get("hoops_without_ball", 0) + 1
+                continue
         chosen = [dominant]
         if follows_play:
             for track in sorted(tracks, key=_confidence, reverse=True):

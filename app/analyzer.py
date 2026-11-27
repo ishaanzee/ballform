@@ -29,18 +29,20 @@ from app.game import add_court_metrics, analyze_game_shots
 from app.camera_motion import anchor_frame, build_court_map, court_json, draw_court
 from app.court import STANDARDS, fit as fit_court, parse_landmarks
 from app.court_detect import ClipCalibration
-from app.scoring import RimInput, _rim_at, analyze_shots, bridge_rim_gaps, classify_view
+from app.scoring import RimInput, _rim_at, add_pose_reps, analyze_shots, bridge_rim_gaps, classify_view
 from app.outcome_model import call_outcomes, clip_context, outcome_features as outcome_features_of
 from app.shot_verifier import kept_shots, shot_features
 from app.shots import find_attempts, hand_contacts, type_by_distance
 from app.reid import body_look, reidentify
 from app.tracking import BallHandlerTracker, HandlerDecision, PoseTracker, jersey_descriptor, stitch_tracks
-from app.rim import box_iou, detect_fixed_rim, fixed_hoop_candidates, track_detected_rims, track_marked_rim, xywh
+from app.rim import (box_iou, detect_fixed_rim, fixed_hoop_candidates, rim_candidates, track_detected_rims,
+                     track_marked_rim, xywh)
 from app.vision import COURT_PROFILES, CutDetector, camera_profile, regions, validate_court
-from app.basketball import BasketballDetector, MODEL_FILENAME, MODEL_URL, MODEL_SHA256
+from app.basketball import BasketballDetector, MODEL_FILENAME, MODEL_URL, MODEL_SHA256, PLAYER_CLASSES
 from app.ball_flight import add_flight_metrics
 from app.camera_tilt import camera_tilt
-from app.ball_select import CandidateCourtVision, StaticBallFilter, enabled as static_ball_filter_enabled
+from app.ball_select import (CandidateCourtVision, StaticBallFilter, candidates_from as ball_candidates_from,
+                             enabled as static_ball_filter_enabled, select as select_ball)
 from app.pose import EXPORT_SHAPES, CoreMLPose, TorchPose, export_path
 from app.form_match import match as match_players
 from app.form_signature import shot_signatures
@@ -69,6 +71,16 @@ SKELETON = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23),
 
 
 SCORING_INPUTS = "scoring_inputs.pkl.gz"
+# Form mode measures one shooter, but a gym has other people in view: a rebounder under the
+# basket, players on the next court. The pose model reads one person, the first it finds, so
+# it is shown only the part of the frame around the shooter: the tallest player the
+# basketball detector boxes (_lead_player), with this margin of the box's size on each side
+# (arms and ball above the head are not always inside a player box).
+SUBJECT_MARGIN = .35
+SUBJECT_CONFIDENCE = .4
+# Someone else becomes the shooter only when this much taller in the frame than the current
+# one, so two people of similar size do not swap from frame to frame.
+SUBJECT_TAKEOVER = 1.25
 _VERIFIED_MODELS: dict[Path, tuple[int, int]] = {}
 
 
@@ -206,6 +218,43 @@ def preload_game_models(pose_model: str = "yolo26s-pose") -> list[str]:
         _, prefetch = _basketball_detector("prefetch", loaded, backend=ball.backend)
         prefetch.detect(blank)
     return loaded
+
+
+def _lead_player(objects, previous: tuple[float, float, float, float] | None
+                 ) -> tuple[float, float, float, float] | None:
+    """Normalized xyxy box of the player form mode measures: the tallest one the basketball
+    detector sees, who is the one the camera was pointed at. The previous frame's player
+    (the box overlapping it most) is kept unless someone is SUBJECT_TAKEOVER times taller."""
+    boxes = [box for category, confidence, box in objects or []
+             if category in PLAYER_CLASSES and confidence >= SUBJECT_CONFIDENCE]
+    if not boxes:
+        return None
+    tallest = max(boxes, key=lambda box: box[3] - box[1])
+    if previous is not None:
+        same = max(boxes, key=lambda box: box_iou(xywh(box), xywh(previous)))
+        if box_iou(xywh(same), xywh(previous)) > 0 and tallest[3] - tallest[1] < SUBJECT_TAKEOVER * (same[3] - same[1]):
+            return same
+    return tallest
+
+
+def _pose_window(player: tuple[float, float, float, float], window: tuple[int, int, int, int] | None,
+                 width: int, height: int) -> tuple[int, int, int, int]:
+    """Pixel crop (x1, y1, x2, y2) the pose model is shown for ``player``: the box with
+    SUBJECT_MARGIN around it. The last window is kept while the player, with half that margin,
+    is still inside it and has not shrunk to under half of it: the pose model follows a
+    person from frame to frame in image coordinates, so the crop should not move with every
+    twitch of the box."""
+    w, h = player[2] - player[0], player[3] - player[1]
+    if window is not None:
+        tight = (player[0] - SUBJECT_MARGIN / 2 * w, player[1] - SUBJECT_MARGIN / 2 * h,
+                 player[2] + SUBJECT_MARGIN / 2 * w, player[3] + SUBJECT_MARGIN / 2 * h)
+        inside = (window[0] <= max(0., tight[0]) * width and window[1] <= max(0., tight[1]) * height
+                  and min(1., tight[2]) * width <= window[2] and min(1., tight[3]) * height <= window[3])
+        if inside and h * height >= .5 * (window[3] - window[1]) / (1 + 2 * SUBJECT_MARGIN):
+            return window
+    return (max(0, int((player[0] - SUBJECT_MARGIN * w) * width)), max(0, int((player[1] - SUBJECT_MARGIN * h) * height)),
+            min(width, int(np.ceil((player[2] + SUBJECT_MARGIN * w) * width))),
+            min(height, int(np.ceil((player[3] + SUBJECT_MARGIN * h) * height))))
 
 
 def _track_ball(model: YOLO, bgr: np.ndarray, previous: Detection | None,
@@ -775,11 +824,13 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
             max_gap_frames=max(stride, round(fps * .5)),
             # A fixed camera can see other courts' hoops; a moving one follows play to the
             # hoop in use, and there a zoom can split that hoop into two tracks.
-            balls={b.frame: (b.x, b.y, b.confidence) for b in balls} if profile in COURT_PROFILES else None,
+            balls={b.frame: (b.x, b.y, b.confidence) for b in balls} if profile in COURT_PROFILES or not game_mode else None,
             aspect=width / height, follows_play=profile == "moving",
             # A fixed camera's hoop does not move: once seen steadily for a second it
             # stands in on the frames where it was hidden or its track split.
-            static_hoop_frames=round(fps) if profile in COURT_PROFILES else None)
+            static_hoop_frames=round(fps) if profile in COURT_PROFILES else None,
+            # Form mode's hoop is the one its single shooter shoots at.
+            needs_ball=not game_mode)
         # Net flow was measured around each frame's most confident rim; keep it
         # only where that was the hoop finally chosen.
         for frame_no_, box in flow_rims.items():
@@ -811,6 +862,8 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
                                  for item in shot.evidence]
             shot.number = len(shots) + 1
             shots.append(shot)
+    if not game_mode:
+        shots = add_pose_reps(shots, poses, fps, width / height, handedness)
     outcome_features = verifier_features = None
     if game_mode:
         # Both learned models read the rules' shots and calls before either changes them.
@@ -901,9 +954,19 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         pose_fallback_calls_before = getattr(game_pose_model, "fallback_calls", 0)
         report(.04, f"Pose model loaded: {Path(game_pose_path).name}")
     configured_ball_model = os.environ.get("BALLFORM_YOLO_MODEL")
-    if game_mode and not configured_ball_model:
-        ball_model_path, ball_model = _basketball_detector("ball", loaded_models)
-    else:
+    ball_model = ball_detector_fallback = None
+    if not configured_ball_model:
+        # Form mode reads the ball and the rim from the basketball-trained detector too. The
+        # generic COCO sports-ball class it used before lost the ball in flight on gym
+        # footage (docs/form-validation.md); it remains the fallback when the detector
+        # cannot be loaded, and what BALLFORM_YOLO_MODEL selects.
+        try:
+            ball_model_path, ball_model = _basketball_detector("ball", loaded_models)
+        except Exception as exc:
+            if game_mode:
+                raise
+            ball_detector_fallback = f"{type(exc).__name__}: {exc}"
+    if ball_model is None:
         ball_model_path = configured_ball_model or str(_ensure_model(BALL_MODEL, BALL_MODEL_URL))
         ball_model = _shared_model(("yolo", ball_model_path), lambda: YOLO(ball_model_path), loaded_models)
     pipeline_request = _pipeline_request()
@@ -981,18 +1044,21 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     rim_marked = rim is not None
     # Game mode reads the detector's rim class on every frame during the loop;
     # form mode, whose loop does not run that detector, samples a fixed box.
-    auto_rim = game_mode and not rim_marked
+    auto_rim = (game_mode or isinstance(ball_model, BasketballDetector)) and not rim_marked
     rim_detection_error = None
     # Fixed-camera hoops from zoomed tiles, used on frames whose full view shows no rim.
     fallback_rims: list[tuple[float, tuple[float, float, float, float]]] = []
     rim_tile_search = None
+    form_rims: list[tuple[float, tuple[float, float, float, float]]] = []
+    shooter: tuple[float, float, float, float] | None = None
+    pose_window: tuple[int, int, int, int] | None = None
     stage_started = time.perf_counter()
     if profile == "moving" and rim:
         report(.06, "Tracking the marked rim forward and backward")
         tracked_rims, rim_tracking_lost = track_marked_rim(
             input_path, rim, (rim_frame if rim_frame is not None else
                               round((rim_time_s or 0.0) * fps)), width, height, total)
-    elif not game_mode and rim is None:
+    elif not auto_rim and not game_mode and rim is None:
         report(.06, "Looking for the rim")
         try:
             rim = detect_fixed_rim(input_path, _basketball_detector("ball", loaded_models)[1])
@@ -1042,8 +1108,10 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                 if court_vision and court_vision.static_filter:
                     court_vision.static_filter.reset()
             frame_rim = tracked_rims.get(frame_no) if profile == "moving" else rim
-            if auto_rim and court_vision and (court_vision.rims or fallback_rims):
-                frame_rim = xywh(max(court_vision.rims or fallback_rims)[1])
+            # The rims the detector saw on the previous analyzed frame.
+            seen_rims = court_vision.rims if court_vision else form_rims
+            if auto_rim and (seen_rims or fallback_rims):
+                frame_rim = xywh(max(seen_rims or fallback_rims)[1])
             flow_rims[frame_no] = frame_rim
             players = []
             landmark_maps = []
@@ -1062,20 +1130,32 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                     pose.look = body_look(lab, pose)
                 pose_tracker.update(players)
             else:
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                x1, y1, x2, y2 = 0, 0, width, height
+                if isinstance(ball_model, BasketballDetector):
+                    objects = ball_model.detect(frame) or []
+                    form_rims = rim_candidates(objects)
+                    found = ball_candidates_from([(0, 0, width, height, objects)], width, height, frame_no, time_s)
+                    ball = select_ball([candidate for candidate, _, _ in found], previous_ball, prior_ball, frame_no, time_s)
+                    shooter = _lead_player(objects, shooter) or shooter
+                    if shooter is not None:
+                        pose_window = x1, y1, x2, y2 = _pose_window(shooter, pose_window, width, height)
+                else:
+                    ball = _track_ball(ball_model, frame, previous_ball, prior_ball, frame_no, time_s, width, height)
+                rgb = np.ascontiguousarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
                 result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), int(time_s * 1000))
                 for pose_landmarks in result.pose_landmarks:
-                    landmark_map = {i: (float(v.x), float(v.y), float(v.visibility or 0)) for i, v in enumerate(pose_landmarks)}
+                    # Back from the crop to fractions of the whole frame.
+                    landmark_map = {i: ((x1 + float(v.x) * (x2 - x1)) / width, (y1 + float(v.y) * (y2 - y1)) / height,
+                                        float(v.visibility or 0)) for i, v in enumerate(pose_landmarks)}
                     landmark_maps.append(landmark_map)
                     players.append(PoseFrame(frame_no, time_s, {name: landmark_map[idx] for idx, name in POSE_NAMES.items()}))
-                ball = _track_ball(ball_model, frame, previous_ball, prior_ball, frame_no, time_s, width, height)
             poses.extend(players)
             handler = handler_tracker.update(players, ball, time_s) if handler_tracker else None
             player_frames.append({"frame": frame_no, "time_s": time_s, "players": players,
                                   "handler": handler, "ball": ball,
                                   "possession": court_vision.possession if court_vision else [],
                                   "unposed": court_vision.unposed if court_vision else [],
-                                  "rims": (court_vision.rims or fallback_rims) if court_vision else [],
+                                  "rims": (court_vision.rims if court_vision else form_rims) or fallback_rims,
                                   "events": court_vision.events if court_vision else [],
                                   # Drawn in the review pass, which decodes the source again.
                                   "drawn_poses": landmark_maps})
@@ -1168,7 +1248,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                    if isinstance(ball_model, BasketballDetector) else device,
                    "ball_backend": ball_model.backend if isinstance(ball_model, BasketballDetector) else "ultralytics",
                    "ball_backend_requested": ball_model.requested_backend if isinstance(ball_model, BasketballDetector) else None,
-                   "ball_backend_fallback": ball_model.fallback_reason if isinstance(ball_model, BasketballDetector) else None,
+                   "ball_backend_fallback": ball_model.fallback_reason if isinstance(ball_model, BasketballDetector) else ball_detector_fallback,
                    "ball_execution_providers": ball_model.providers if isinstance(ball_model, BasketballDetector) else None,
                    "models_loaded_this_job": loaded_models,
                    "pose_backend": court_vision.pose_model.backend if court_vision else "mediapipe",

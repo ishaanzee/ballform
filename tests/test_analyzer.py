@@ -263,3 +263,30 @@ def test_a_failed_gpu_check_is_logged_and_falls_back_to_the_cpu(monkeypatch, cap
         assert analyzer._device() == "cpu"
     record = next(r for r in caplog.records if "CPU" in r.getMessage())
     assert record.exc_info and "Metal is unavailable" in str(record.exc_info[1])
+
+
+def test_form_mode_shooter_is_the_tallest_player_not_the_first_person_seen():
+    from app.analyzer import _lead_player
+    # HAz: the pose model, reading one person, followed a rebounder under the basket for the
+    # whole clip; the shooter, nearer the camera, was never measured.
+    shooter, rebounder = (.10, .30, .25, .90), (.65, .40, .72, .65)
+    objects = [(4, .9, rebounder), (5, .8, shooter), (1, .9, (.5, .1, .52, .13)), (10, .9, (.6, .2, .65, .22))]
+    assert _lead_player(objects, None) == shooter
+    assert _lead_player(objects, rebounder) == shooter
+    assert _lead_player([(4, .2, shooter)], None) is None  # too faint to be a player
+    # Two people of similar size do not swap from frame to frame: the current one is kept.
+    partner = (.50, .25, .65, .90)
+    assert _lead_player([(4, .9, partner), (4, .9, shooter)], shooter) == shooter
+    assert _lead_player([(4, .9, partner), (4, .9, shooter)], None) == partner
+
+
+def test_pose_window_surrounds_the_shooter_and_stays_put():
+    from app.analyzer import _pose_window
+    window = _pose_window((.40, .30, .50, .80), None, 1000, 1000)
+    assert window == pytest.approx((365, 125, 535, 975), abs=1)
+    # A twitch of the box keeps the window; walking out of it moves it; the frame bounds it.
+    assert _pose_window((.41, .31, .51, .80), window, 1000, 1000) == window
+    assert _pose_window((.60, .30, .70, .80), window, 1000, 1000) == pytest.approx((565, 125, 735, 975), abs=1)
+    assert _pose_window((.0, .0, .2, 1.), None, 1000, 1000) == pytest.approx((0, 0, 270, 1000), abs=1)
+    # A much smaller player in the old window (the shooter walked away) gets a window of their own.
+    assert _pose_window((.42, .40, .46, .60), window, 1000, 1000) != window

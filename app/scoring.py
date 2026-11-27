@@ -57,6 +57,16 @@ BESIDE_NET_SEEN = 2
 # zoom out from a close-up of the shooter as the ball flies (dd7635, 0.65).
 FLIGHT_ABOVE = .75
 FLIGHT_RISE = .55
+# A ball leaving through the top of the frame is last detected whole with its top edge
+# within about its own diameter of the frame's edge; after that it is cut off.
+TOP_EXIT_DIAMETERS = 1.
+# Wrist to fingertips is about 19 cm and a ball's radius 12 cm: at the release the ball's
+# centre is about 2.6 of its radii from the wrist.
+HAND_REACH_RADII = 2.6
+# The release the arm shows and a ball arc are one shot when the arc's first frame is from
+# a quarter second before that release (the two estimates of one release differ by a few
+# frames) to a second after it (the ball picked up late in a flight of about a second).
+POSE_REP_ARC_FROM_S, POSE_REP_ARC_TO_S = -.25, 1.
 
 
 def _rim_at(rim: RimInput, frame: int) -> RimBox | None:
@@ -181,9 +191,30 @@ def find_release(ball: Sequence[Detection], poses: Sequence[PoseFrame], start: i
         near_frame = min(candidates)[1]
         # The release follows the last close hand/ball contact before separation.
         threshold = min(.12, max(0.035, min(c[0] for c in candidates) * 1.8))
+        if not game_mode:
+            # A ball followed while it is held sits a ball radius from the wrist, and 1.8 times
+            # that ends the contact as the ball rolls up the fingers, a few frames before it
+            # leaves them (U3A: 0.09-0.16 s early). It is in the hand for as long as its
+            # centre is within the hand's reach of the wrist.
+            radii = [_radius_y(by_frame[f], aspect_ratio) for _, f in candidates if by_frame[f].radius > 0]
+            if radii:
+                threshold = min(.12, max(threshold, HAND_REACH_RADII * float(np.median(radii))))
         close = [f for d, f in candidates if d <= threshold and f >= near_frame]
         return max(close, default=near_frame)
-    return start
+    return start if game_mode else _fastest_rise(ball, start, apex)
+
+
+def _fastest_rise(ball: Sequence[Detection], start: int, apex: int) -> int:
+    """Frame at which the ball climbs fastest between ``start`` and ``apex``: the release when
+    no hand was seen on the ball. The hand speeds the ball up until it lets go and gravity
+    slows it from then on. A ball followed while it was still held (the shooter seen from
+    behind, the arm hidden: 73m) otherwise had its release put at the start of the track, up
+    to a second early."""
+    seen = sorted((b for b in ball if start <= b.frame <= apex), key=lambda b: b.frame)
+    if len(seen) < 3:
+        return start
+    climb = [(before.y - after.y) / (after.frame - before.frame) for before, after in zip(seen, seen[2:])]
+    return seen[1 + max(range(len(climb)), key=climb.__getitem__)].frame
 
 
 def _trajectory_release_angle(ball: Sequence[Detection], release_frame: int, fps: float, aspect_ratio: float = 1.0) -> float | None:
@@ -195,6 +226,14 @@ def _trajectory_release_angle(ball: Sequence[Detection], release_frame: int, fps
     t = np.asarray([(p.frame - release_frame) / fps for p in pts])
     vx = float(np.polyfit(t, x, 1)[0])
     vy = float(np.polyfit(t, y, 1)[0])
+    if len(pts) >= 4:
+        # Gravity slows the rise all through the window, so a straight line gives the mean
+        # climb over 0.3 s, not the climb at release: a 52 degree free throw reads 43. Fit
+        # the fall as well and take the slope at the release. A fit that curves upward is
+        # noise (the ball still in the hand), and the straight line is kept.
+        fall, climb, _ = (float(c) for c in np.polyfit(t, y, 2))
+        if fall > 0:
+            vy = climb
     return math.degrees(math.atan2(-vy, abs(vx)))
 
 
@@ -253,9 +292,57 @@ def _round(value: float | None) -> float | None:
     return round(value, 1) if value is not None and math.isfinite(value) else None
 
 
+def _radius_y(ball: Detection, aspect_ratio: float) -> float:
+    """Ball radius as a fraction of frame height (``Detection.radius`` is of the longer side)."""
+    return ball.radius * max(aspect_ratio, 1.0)
+
+
+def left_through_top(ordered: Sequence[Detection], index: int, fps: float, aspect_ratio: float = 1.0) -> bool:
+    """True when ``ordered[index]`` is the last sight of a ball rising out of the top of the frame.
+
+    A phone framed on the shooter and the hoop often cuts off the top of the arc: the ball is
+    then unseen at its apex, for longer than a track gap is bridged when the arc is high. Its
+    top edge is within TOP_EXIT_DIAMETERS ball diameters of the frame's top, it climbed to there
+    over the last quarter second with no gap, and it is not seen on the following frames (a
+    hole longer than analysis interpolates, or the end of the track). Only for a fixed camera:
+    a camera that follows play loses the ball off the top for other reasons.
+    """
+    ball = ordered[index]
+    radius = _radius_y(ball, aspect_ratio)
+    hole = max(2, round(fps * .25))
+    if radius <= 0 or ball.y - radius > 2 * TOP_EXIT_DIAMETERS * radius:
+        return False
+    if index + 1 < len(ordered) and ordered[index + 1].frame - ball.frame <= hole:
+        return False
+    rise = [b for b in ordered[max(0, index - hole):index] if ball.frame - b.frame <= hole]
+    if len(rise) < 2 or any(b.frame - a.frame > max(2, round(fps * .1)) for a, b in zip(rise, [*rise[1:], ball])):
+        return False
+    return rise[0].y - ball.y > max(.015, 2 * radius) and all(a.y > b.y for a, b in zip(rise, [*rise[1:], ball]))
+
+
+def returns_from_top(ordered: Sequence[Detection], index: int, fps: float, aspect_ratio: float = 1.0) -> bool:
+    """True when the detection after ``ordered[index]`` (a ball that left through the top of the
+    frame) is that ball coming back down: it reappears where its sideways speed at the exit
+    carries it (a ball in flight keeps that speed), and falls from there."""
+    if index + 2 >= len(ordered) or index < 2:
+        return False
+    out, back, after = ordered[index], ordered[index + 1], ordered[index + 2]
+    hole = max(2, round(fps * .25))
+    before = [b for b in ordered[max(0, index - hole):index + 1] if out.frame - b.frame <= hole]
+    if len(before) < 3 or after.frame - back.frame > hole or after.y <= back.y:
+        return False
+    speed = float(np.polyfit([b.frame for b in before], [b.x for b in before], 1)[0])
+    travelled = speed * (back.frame - out.frame)
+    return abs(back.x - out.x - travelled) * aspect_ratio <= max(3 * _radius_y(out, aspect_ratio), .25 * abs(travelled) * aspect_ratio)
+
+
 def arc_apexes(ordered: Sequence[Detection], poses: Sequence[PoseFrame], fps: float,
-               game_mode: bool = False) -> list[int]:
-    """Frames of ball arc apexes, at most one per second; ``ordered`` is sorted by frame."""
+               game_mode: bool = False, aspect_ratio: float = 1.0) -> list[int]:
+    """Frames of ball arc apexes, at most one per second; ``ordered`` is sorted by frame.
+
+    Outside game mode (one shooter, fixed camera) an arc whose top is above the frame counts
+    too: its apex is the last frame before the ball left through the top (left_through_top).
+    """
     # Candidate apexes: strong upward approach, downward departure, and enough prominence.
     candidates: list[int] = []
     # Wide game footage often has a broad apex near the top of the image.
@@ -264,8 +351,20 @@ def arc_apexes(ordered: Sequence[Detection], poses: Sequence[PoseFrame], fps: fl
     gap = max(1, round(fps * (0.4 if game_mode else 0.25)))
     frames = [b.frame for b in ordered]
     max_gap = max(2, round(fps * .35))
-    for i in range(1, len(ordered) - 1):
+
+    def keep(current: Detection) -> None:
+        if not candidates or current.frame - candidates[-1] > fps * 1.0:
+            candidates.append(current.frame)
+        elif current.y < next(b.y for b in ordered if b.frame == candidates[-1]):
+            candidates[-1] = current.frame
+
+    for i in range(1, len(ordered)):
         current = ordered[i]
+        if not game_mode and left_through_top(ordered, i, fps, aspect_ratio):
+            keep(current)
+            continue
+        if i == len(ordered) - 1:
+            break
         if current.y > ordered[i - 1].y or current.y > ordered[i + 1].y:
             continue
         before_idx = max(0, bisect_right(frames, current.frame - gap) - 1)
@@ -281,10 +380,7 @@ def arc_apexes(ordered: Sequence[Detection], poses: Sequence[PoseFrame], fps: fl
             # Only reject an obvious below-shoulder bounce, with both shoulders visible.
             if len(shoulders) == 2 and all(shoulders) and current.y > max(p[1] for p in shoulders) + .05:
                 continue
-            if not candidates or current.frame - candidates[-1] > fps * 1.0:
-                candidates.append(current.frame)
-            elif current.y < next(b.y for b in ordered if b.frame == candidates[-1]):
-                candidates[-1] = current.frame
+            keep(current)
     return candidates
 
 
@@ -515,19 +611,22 @@ def analyze_shots(
     ordered = sorted(ball, key=lambda b: b.frame)
     frames = [b.frame for b in ordered]
     max_gap = max(2, round(fps * .35))
-    candidates = arc_apexes(ordered, poses, fps, game_mode)
+    candidates = arc_apexes(ordered, poses, fps, game_mode, aspect_ratio)
 
     results: list[ShotResult] = []
     for apex_frame in candidates:
         apex_idx = min(range(len(ordered)), key=lambda i: abs(ordered[i].frame - apex_frame))
         lo = bisect_left(frames, apex_frame - fps * 1.25)
         hi = bisect_right(frames, apex_frame + fps * 1.5) - 1
+        above_frame = not game_mode and left_through_top(ordered, apex_idx, fps, aspect_ratio)
+        # The ball comes back into view on its way down: the arc carries on across the hole.
+        returned = above_frame and apex_idx < hi and returns_from_top(ordered, apex_idx, fps, aspect_ratio)
         for index in range(apex_idx, lo, -1):
             if frames[index] - frames[index - 1] > max_gap:
                 lo = index
                 break
         for index in range(apex_idx, hi):
-            if frames[index + 1] - frames[index] > max_gap:
+            if frames[index + 1] - frames[index] > max_gap and not (returned and index == apex_idx):
                 hi = index
                 break
         segment = ordered[lo : hi + 1]
@@ -541,6 +640,20 @@ def analyze_shots(
         )
         if game_mode and not release_contact:
             continue
+        if not game_mode and release_ball is not None and not above_frame:
+            # A ball lifted to the set point and dipped before the push makes a small arc of
+            # its own while still in the hands (qU4, half a second before each release), and
+            # an empty net boxed as a ball makes one where the track jumps to it (73m). A
+            # shot's ball flies: it rises from the release by FLIGHT_RISE torso lengths, as in
+            # game mode, unless it left the frame before it could.
+            body = _nearest_pose(poses, release, fps)
+            parts = [_point(body, name, aspect_ratio) for name in
+                     ("left_shoulder", "right_shoulder", "left_hip", "right_hip")] if body else []
+            if parts and all(parts):
+                torso = distance(((parts[0][0] + parts[1][0]) / 2, (parts[0][1] + parts[1][1]) / 2),
+                                 ((parts[2][0] + parts[3][0]) / 2, (parts[2][1] + parts[3][1]) / 2))
+                if release_ball.y - ordered[apex_idx].y < FLIGHT_RISE * torso:
+                    continue
         if game_mode:
             apex_ball = ordered[apex_idx]
             flight_supported = False
@@ -562,10 +675,15 @@ def analyze_shots(
             if not flight_supported:
                 continue
         outcome, confidence, evidence, outcome_frame = "unknown", 0.0, ["Ball arc detected"], None
+        if above_frame:
+            evidence[0] = ("Ball arc detected: the ball left the top of the frame"
+                           + (" and came back down into view" if returned else " and its descent was not seen"))
         evidence.append(
             "Release time estimated from visible shooting-hand/ball proximity"
             if release_contact else
             "Release contact unavailable: timestamp uses the start of the visible arc and may precede or follow actual release"
+            if game_mode else
+            "Release contact unavailable: the hand was not seen on the ball, so the release is taken where the ball climbs fastest"
         )
         measured = rim_by_arrival(rim, apex_frame, fps)
         if measured:
@@ -587,6 +705,98 @@ def analyze_shots(
             cues=cues,
             outcome_frame=outcome_frame,
         ))
+        if release_ball is not None:
+            results[-1].__dict__["_release_ball_y"] = release_ball.y  # read by _thrown_by_shooter; not serialized
         if measured:
             remember(results[-1], apex_frame, segment, ordered)
     return results
+
+
+def _thrown_by_shooter(shot: ShotResult, poses: Sequence[PoseFrame], fps: float, aspect_ratio: float,
+                       handedness: str) -> bool:
+    """False when a ball arc is plainly not the shooter's shot: every ball that goes up and
+    comes down is an arc, and a gym clip has many that are not shots (a dribble before a free
+    throw, the rebounder's pass back, the ball bouncing off the rim or the floor).
+
+    With the shooter's pose in view at the arc's start, a shot is let go by the shooting hand
+    (hand and ball seen together) with the wrist no lower than the shoulder, allowing 0.15
+    torso lengths as game mode does. Without a pose there, or with the arm hidden, nothing
+    says it is not a shot and it is kept. Whatever the arm shows, a ball that starts its climb
+    below the shoulders, or is already coming down, is not a shot.
+    """
+    launch = shot.metrics.get("release_angle_2d_deg")
+    if launch is not None and launch <= 0:
+        return False  # a shot's ball goes up from the release; this one was already coming down
+    pose = _nearest_pose(poses, round(shot.release_s * fps), fps)
+    if pose is None:
+        return True
+    hips = [_point(pose, f"{side}_hip", aspect_ratio) for side in ("left", "right")]
+    shoulders = [_point(pose, f"{side}_shoulder", aspect_ratio) for side in ("left", "right")]
+    torso = (distance(((shoulders[0][0] + shoulders[1][0]) / 2, (shoulders[0][1] + shoulders[1][1]) / 2),
+                      ((hips[0][0] + hips[1][0]) / 2, (hips[0][1] + hips[1][1]) / 2)) if all(hips) and all(shoulders) else 0.)
+    ball_y = shot.__dict__.get("_release_ball_y")
+    if ball_y is not None and torso > 0 and ball_y > max(point[1] for point in shoulders) + .15 * torso:
+        return False  # let go, or first rising, below the shoulders: a dribble or a bounce off the floor
+    shoulder, wrist = (_point(pose, f"{handedness}_{k}", aspect_ratio) for k in ("shoulder", "wrist"))
+    if shoulder is None or wrist is None:
+        return True
+    if not any(item.startswith("Release time estimated") for item in shot.evidence):
+        return False
+    return wrist[1] <= shoulder[1] + .15 * torso
+
+
+def add_pose_reps(shots: list[ShotResult], poses: Sequence[PoseFrame], fps: float, aspect_ratio: float = 1.0,
+                  handedness: str = "right") -> list[ShotResult]:
+    """Form mode's shots with the ones only the shooting arm shows, in time order.
+
+    A shot is found from the ball's arc, so a ball the detector loses in flight (motion blur,
+    an unusual ball, a busy background) loses the whole rep, arm measurements included, though
+    the arm was in plain view. ``app.form_signature`` finds a shot from the arm alone: the
+    wrist rises above the nose while the elbow opens from its set point. Each such rep with
+    no arc of its own is added with the arm measurements, no launch angle and no outcome. An
+    arc whose release contact was not seen takes the arm's release time instead of the start
+    of its visible flight. An arc the arm does not show as a shot is kept only when it could
+    be one (_thrown_by_shooter).
+    """
+    from app.form_signature import MIN_EXTEND_S, shot_signatures
+
+    def metrics_at(release_s: float, ball: Sequence[Detection] = ()):
+        return _form_metrics(poses, ball, round(release_s * fps), fps, aspect_ratio, handedness)
+
+    found = list(shots)
+    by_arm: set[int] = set()
+    # A pose that jumps opens the elbow within one analyzed frame. The match's own bound
+    # (0.08 s, set on its templates) is over two frames at 30 fps and dropped real pushes
+    # there (qU4: 0.06-0.07 s); here anything spread over more than a frame and a half counts.
+    times = sorted(p.time_s for p in poses)
+    steps = [b - a for a, b in zip(times, times[1:]) if b > a]
+    frame_s = float(np.median(steps)) if steps else 1 / fps
+    for signature in shot_signatures(poses, aspect_ratio, handedness, min_extend_s=min(MIN_EXTEND_S, 1.5 * frame_s)):
+        release = round(signature["release_s"], 2)
+        arc = next((s for s in found if POSE_REP_ARC_FROM_S <= s.release_s - release <= POSE_REP_ARC_TO_S), None)
+        if arc is None:
+            metrics, cues = metrics_at(release)
+            hold = signature["features"].get("follow_hold_s") or .5
+            arc = ShotResult(
+                number=0, start_s=round(signature["set_s"], 2), release_s=release, end_s=round(release + hold, 2),
+                outcome="unknown", outcome_confidence=0.0,
+                evidence=["Shot found from the shooting arm: the wrist rose above the head as the elbow straightened",
+                          "The ball's flight was not tracked, so this shot has no launch angle and no outcome"],
+                metrics=metrics, cues=cues)
+            found.append(arc)
+        elif any(item.startswith("Release contact unavailable") for item in arc.evidence):
+            launch = arc.metrics.get("release_angle_2d_deg")
+            arc.release_s = release
+            arc.metrics, arc.cues = metrics_at(release)
+            # Measured from the ball's visible flight, which the arm's release time does not change.
+            arc.metrics["release_angle_2d_deg"] = launch
+            if launch is not None:
+                arc.cues.append("Launch angle is a camera-plane estimate and changes with camera orientation; it is not a calibrated 3D launch angle.")
+            arc.evidence = ["Release time taken from the shooting arm: the hand and ball were not seen together at the release"
+                            if item.startswith("Release contact unavailable") else item for item in arc.evidence]
+        by_arm.add(id(arc))
+    found = [s for s in found if id(s) in by_arm or _thrown_by_shooter(s, poses, fps, aspect_ratio, handedness)]
+    found.sort(key=lambda s: s.release_s)
+    for number, shot in enumerate(found, 1):
+        shot.number = number
+    return found

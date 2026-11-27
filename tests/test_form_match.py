@@ -101,6 +101,30 @@ def test_each_free_throw_in_a_clip_is_a_rep_and_a_hanging_arm_is_none():
     assert shot_signatures(shooter(start=99)) == []
 
 
+def test_push_after_a_long_hold_at_the_set_point_is_found():
+    # qU4: the ball is held in front of the face, wrist above the nose, for over a second
+    # before the push; looking only at the first 0.6 s of the raise found no free throw.
+    poses = shooter()
+    at = next(i for i, pose in enumerate(poses) if pose.time_s >= 1.4)
+    held = poses[:at] + [PoseFrame(0, 0., dict(poses[at].landmarks)) for _ in range(36)] + poses[at:]
+    for frame, pose in enumerate(held):
+        pose.frame, pose.time_s = frame, frame / FPS
+    reps = shot_signatures(held)
+    assert len(reps) == 1
+    assert reps[0]["release_s"] == pytest.approx(shot_signatures(shooter())[0]["release_s"] + 36 / FPS, abs=.05)
+    assert reps[0]["features"]["set_elbow_deg"] == pytest.approx(70, abs=4)
+
+
+def test_pose_jump_bound_can_follow_the_frame_rate():
+    # At 30 fps a real push opens the elbow in two or three frames; the 0.08 s bound the
+    # templates use dropped those (qU4, 0.06-0.07 s). Form mode passes a frame-based bound.
+    quick = shooter()
+    for pose in quick:   # the same shot played 2.4 times faster: 0.2 s of extension in 0.083 s
+        pose.time_s /= 2.4
+    assert shot_signatures(quick) == []
+    assert len(shot_signatures(quick, min_extend_s=.03)) == 1
+
+
 def test_hold_cut_off_by_the_end_of_the_clip_is_not_reported():
     features = shot_signatures(shooter(duration=1.9))[0]["features"]
     assert features["follow_hold_s"] is None
