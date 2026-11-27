@@ -16,6 +16,39 @@ There are three camera profiles. `Stationary courtside` is the default.
 
 The rim no longer needs marking. In game mode, the basketball detector's rim class finds a snug box around the hoop ring on every frame, whatever the camera profile. The frames are linked into one hoop per camera segment, one-off false detections are dropped, and jitter is smoothed with a local line fit. It restarts after camera cuts. On four test clips it found the rim on every game frame. It called all four shots made, which close-ups of the ball passing through the net confirm; three of them previously had no outcome at all. Form mode reads the rim the same way, from the same detector on every frame, and uses a hoop only when the ball is seen falling at it (within a rim width above or below the ring): the detector also boxes hoop-like things nobody shoots at, such as a floodlight bar behind an outdoor court. Without such a hoop there is no rim and outcomes stay unknown until one is marked. Dragging a box in the preview still overrides the detection: it is fixed on stationary cameras and tracked from that frame on a moving one. Reports say whether the rim was `detected` or `marked` under `diagnostics.rim_source`. With several hoops in view, a moving camera uses the one detected more strongly. A fixed camera uses the one the ball drops onto or is lifted to, so a gym's neighbouring hoops are skipped; if no shot reaches any hoop, it falls back to the strongest. When a fixed camera's full frames show no steady rim (a small hoop at the edge of a 720p frame, an outdoor gooseneck hoop), zoomed tiles of six sampled frames are searched instead (`diagnostics.rim_tile_search`). Mark the rim if the wrong hoop is chosen. Form mode was checked on 15 public single-shooter clips; what it found and missed is in [form-validation.md](form-validation.md).
 
+Both fixed profiles (courtside and elevated) also look at the footage at its own resolution. The basketball detector reads a 640×640 image, so a full 1080p frame reaches it shrunk 3× and each side crop 1.7×. A fixed camera says where to look closer: its hoops stay where they were first seen, and the ball is near where the tracker last had it. So two 640-pixel squares are cut from the source frame, unscaled, and detected in one batched call (`app/native_crops.py`): one around the hoop nearest the ball, on frames where the full frame shows no confident ball or did not box that hoop, and one around the ball's predicted position, on frames with no confident full-frame ball while the tracker held one in the last 0.3 s. A hoop counts once the detector has boxed it three times, or the tile search found it. A ball found only in these crops below 0.65 confidence can continue a track but not start one, since a head or a net fills more of a crop than of a frame. A moving camera gets none of this. Reports count the crops under `diagnostics.native_crops`.
+
+A fixed camera also skips a still false ball by default: the static ball filter (`app/ball_select.py`), which stays opt-in for a moving camera. On one test video a spare ball lying beside the court was boxed at 0.8 on every frame, so no crop searched for the ball in play and 9 of that video's 11 shots were missed; with the filter 2 are. `BALLFORM_STATIC_BALL_FILTER=0` turns the filter off, `=1` turns it on for every profile.
+
+Measured on the 45 fixed-camera dev clips (`eval/fixed.csv`, five videos, 44 shots, 9,456 analyzed frames) against commit `62f9ae0`, 2026-11-27:
+
+| | before | native crops | native crops + static filter (the default) |
+|---|---|---|---|
+| shots found | 31 of 44 | 32 | 39 |
+| found and outcome right | 24 | 25 | 32 |
+| false shots | 4 | 3 | 3 |
+| make/miss called, right | 26, 24 | 27, 25 | 34, 32 |
+| misses called made | 1 | 2 | 2 |
+| frames with a ball, four videos without the spare ball | 67.6% | 72.4% | 72.3% |
+| frames with a detector rim box | 55.4% | 58.7% | 58.7% |
+| frames with a scoring rim | 81.0% | 83.6% | 83.6% |
+| detector calls per frame | 2.06 | 2.75 | 2.95 |
+| seconds per clip, ten clips, shared machine | 45.2 | 58.1 (1.29x) | 60.6 (1.34x) |
+
+Paired, no shot was lost and none changed for the worse; the eight found are seven on the spare-ball video (the filter) and one on the 720p wall camera (the crops), which was then called made though it missed. The crops recovered 15% of the frames that had no ball (4% on the 720p wall camera, 18–26% on the other videos), fewer than the 27–38% (12% on the wall camera) that a crop around the ball's interpolated position finds in gaps of up to 0.5 s: in the frame loop the prediction is not always right, and 38% of the frames still without a ball come after the tracker lost it for more than 0.3 s, when no ball crop is cut. Upsampled crops (480 or 320 source pixels) found no more than the unscaled one. The outdoor gooseneck hoop and the hoops at the edge of the 720p frame are still not boxed by the detector at source resolution (a rim box on 6% and 4% of those frames). These clips have been tuned on and behave like about seven independent samples, and the filter's gain on them comes from one video.
+
+The blind fixed-camera set (`eval/fixed-holdout.csv` as it stood on 2026-11-27: 52 clips, 48 shots), scored once per version, summary only, nothing tuned on it:
+
+| | before | native crops | native crops + static filter (the default) |
+|---|---|---|---|
+| shots found | 12 of 48 (25%) | 15 (31%) | 19 (40%) |
+| found and outcome right | 5 | 7 | 8 |
+| false shots | 0 | 0 | 0 |
+| make/miss called, right | 6, 5 | 9, 7 | 10, 8 |
+| misses called made | 1 | 2 | 2 |
+
+So both parts carry over to unseen footage (three shots from the crops, four more from the filter), and unseen fixed-camera footage is far harder than the dev clips suggest: 40% of shots found against 89%. The intervals are wide (19 of 48 is 27–54%), and with summaries only the changes cannot be paired shot by shot.
+
 `Pickup / elevated wide view` is for a fixed, wide, elevated camera. It tracks players and the ball, and reports make/miss when the rim is detected or marked.
 
 `Moving broadcast + tracked rim` is the profile for NBA and other broadcast footage, meaning a continuous pan or moderate zoom. The detected rim follows the hoop through pans, zooms and cuts. It can score the rim crossing, use net motion as supporting evidence, and place the green make pulse over the moving hoop. If you mark the rim instead, a local CSRT tracker follows your box forward and backward from that frame; a hard cut, a lost track or an implausible jump then ends outcome scoring rather than producing a confident-looking lie.
