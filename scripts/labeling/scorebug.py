@@ -293,7 +293,9 @@ def _vision_ocr(images):
         request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
         request.setUsesLanguageCorrection_(False)
         handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg, None)
-        handler.performRequests_error_([request], None)
+        ok, error = handler.performRequests_error_([request], None)
+        if not ok:  # e.g. a sandbox that keeps Vision from its compiled models: never read that as "no bug"
+            raise RuntimeError(f"Apple Vision text recognition failed: {error}")
         found = []
         for obs in request.results() or []:
             candidate = obs.topCandidates_(1)[0]

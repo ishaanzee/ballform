@@ -12,6 +12,10 @@ a rim known at arrival only; eval/fixed.csv too, each video a group), then:
 
     python scripts/train_outcome_model.py --runs eval/runs --jobs data/jobs
 
+--weak adds machine-labeled shots (scripts/labeling/weak.py: make/miss from ESPN play-by-play,
+release from the scorebug) analyzed into --weak-runs, each game a group like the dev games.
+Rows timed from the game clock (low confidence) are left out: their release can be seconds off.
+
 Rerun after any change to the shot or outcome rules; --rows caches the replayed
 measurements (--reuse reads them back instead of replaying).
 """
@@ -73,13 +77,27 @@ def replay_job(job_id: str, jobs_dir: Path, runs_dir: Path, court_landmarks: Pat
             for shot, f in zip(scored["shots"], features)]
 
 
-def collect(label_paths: list[Path], jobs_dir: Path, runs_dir: Path, workers: int) -> list[dict]:
+def weak_labels(path: Path, confidences: set[str]) -> list:
+    """Weak rows (scripts/labeling/weak.py) of the given confidences, as evaluation labels."""
+    import csv
+    with path.open(newline="") as handle:
+        keep = {(row["job_id"], row["release_s"]) for row in csv.DictReader(handle) if row["confidence"] in confidences}
+    return [label for label in EV.read_labels(path) if (label.job_id, f"{label.release_s:.2f}") in keep]
+
+
+def collect(label_paths: list[Path], jobs_dir: Path, runs_dir: Path, workers: int,
+            weak: tuple[Path, Path, Path, set[str]] | None = None) -> list[dict]:
     rows = []
     court_landmarks = ROOT / "eval" / "court_landmarks.json"
-    for path in label_paths:
+    sources = [(path, jobs_dir, runs_dir, None) for path in label_paths]
+    if weak is not None:
+        sources.append((weak[0], weak[1], weak[2], weak[3]))
+    for path, jobs_dir, runs_dir, confidences in sources:
         assert "holdout" not in path.name, "never train on a holdout set"
         by_job: dict[str, list] = {}
-        for label in EV.read_labels(path):
+        for label in (EV.read_labels(path) if confidences is None else weak_labels(path, confidences)):
+            if confidences is not None and not (runs_dir / label.job_id / "scoring_inputs.pkl.gz").exists():
+                continue  # a weak clip not analyzed yet
             by_job.setdefault(label.job_id, []).append(label)
         started = time.time()
         with ProcessPoolExecutor(workers, initializer=_one_thread) as pool:
@@ -96,7 +114,7 @@ def collect(label_paths: list[Path], jobs_dir: Path, runs_dir: Path, workers: in
                         continue
                     if match.label.outcome not in ("made", "missed"):
                         continue
-                    rows.append({"set": path.stem, "job_id": job, "game": game, "label_release_s": match.label.release_s,
+                    rows.append({"set": "weak" if confidences is not None else path.stem, "job_id": job, "game": game, "label_release_s": match.label.release_s,
                                  "made": int(match.label.outcome == "made"),
                                  "rules": CALL.get(match.shot["outcome"], -1), "features": match.shot["features"]})
         print(f"{path.name}: {len(by_job)} clips replayed in {time.time() - started:.0f} s", file=sys.stderr)
@@ -192,6 +210,12 @@ def main(argv=None) -> int:
                         help="fixed-camera labels, trained on too (grouped by video, as games)")
     parser.add_argument("--dev-only", action="store_true",
                         help="train on --labels only; --fixed is then reported as transfer")
+    parser.add_argument("--weak", type=Path, help="weak labels CSV to train on too (scripts/labeling/weak.py collect)")
+    parser.add_argument("--weak-jobs", type=Path, help="the weak clips' job folders")
+    parser.add_argument("--weak-runs", type=Path, default=ROOT / "eval" / "runs-weak",
+                        help="where weak.py analyze saved the weak clips' measurements")
+    parser.add_argument("--weak-confidence", default="high,medium",
+                        help="weak rows to use, by release-time confidence (default high,medium)")
     parser.add_argument("--rows", type=Path, help="cache of the replayed measurements")
     parser.add_argument("--reuse", action="store_true", help="read --rows instead of replaying")
     parser.add_argument("--out", type=Path, default=MODEL_PATH)
@@ -201,7 +225,11 @@ def main(argv=None) -> int:
     if args.reuse and args.rows and args.rows.exists():
         rows = json.loads(args.rows.read_text())
     else:
-        rows = collect(paths, args.jobs, args.runs, args.workers)
+        weak = None
+        if args.weak:
+            weak = (args.weak, args.weak_jobs or args.weak.parent / "jobs", args.weak_runs,
+                    set(args.weak_confidence.split(",")))
+        rows = collect(paths, args.jobs, args.runs, args.workers, weak)
         if args.rows:
             args.rows.write_text(json.dumps(rows))
     X = np.array([[row["features"].get(name, np.nan) for name in FEATURES] for row in rows], float)
@@ -209,11 +237,13 @@ def main(argv=None) -> int:
     rules = np.array([row["rules"] for row in rows])
     groups = np.array([row["game"] for row in rows])
     dev = np.array([row["set"] == args.labels.stem for row in rows])
-    fixed = ~dev
-    train = dev | (fixed & (not args.dev_only))
+    weak_set = np.array([row["set"] == "weak" for row in rows])
+    fixed = ~dev & ~weak_set
+    train = dev | weak_set | (fixed & (not args.dev_only))
     fresh = dev & np.isin(groups, list(FRESH))
     print(f"{int(dev.sum())} dev shots ({len(set(groups[dev]))} games, {int(y[dev].sum())} made), "
-          f"{int(fixed.sum())} fixed shots ({len(set(groups[fixed]))} videos); training on {int(train.sum())}")
+          f"{int(fixed.sum())} fixed shots ({len(set(groups[fixed]))} videos), {int(weak_set.sum())} weak shots "
+          f"({len(set(groups[weak_set]))} games, {int(y[weak_set].sum())} made); training on {int(train.sum())}")
     with ProcessPoolExecutor(args.workers) as pool:
         p = grouped_oof(X, y, groups, train, pool)
         lo, hi = nested_thresholds(X, y, rules, groups, train, pool)
@@ -223,7 +253,8 @@ def main(argv=None) -> int:
         p[fixed] = model.p_made([dict(zip(FEATURES, x)) for x in X[fixed]])
         lo[fixed], hi[fixed] = t_lo, t_hi
     print("\nLOGO (each game's shots from a model that never saw that game; thresholds by nested LOGO):")
-    for name, mask in (("all dev", dev), ("fresh 16", fresh), ("tuned 40", dev & ~fresh), ("fixed", fixed)):
+    for name, mask in (("all dev", dev), ("fresh 16", fresh), ("tuned 40", dev & ~fresh), ("fixed", fixed),
+                       ("weak", weak_set)):
         if not mask.any():
             continue
         print(line(f"rules, {name}", mask, y, rules))
@@ -232,7 +263,8 @@ def main(argv=None) -> int:
     chosen = sorted({(float(a), float(b)) for a, b in zip(lo[train], hi[train])})
     print(f"\nnested-LOGO thresholds per fold (t_lo, t_hi): {chosen}")
     print(f"shipped thresholds (from all LOGO p): missed at p <= {t_lo}, made at p >= {t_hi}")
-    model.meta = {"trained_on": [p_.name for p_ in paths if p_ == args.labels or not args.dev_only],
+    model.meta = {"trained_on": [p_.name for p_ in paths if p_ == args.labels or not args.dev_only]
+                  + ([f"weak labels ({int(weak_set.sum())} shots)"] if weak_set.any() else []),
                   "shots": int(train.sum()), "games": len(set(groups[train])), "params": PARAMS,
                   "trained": time.strftime("%Y-%m-%d")}
     model.save(args.out)

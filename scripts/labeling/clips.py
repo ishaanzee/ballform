@@ -57,6 +57,27 @@ def resolve_clip(clip: str) -> Path:
     raise SystemExit(f"no clip at {clip} and no job {clip} under data/jobs")
 
 
+def encode(source: Path, start: float, duration: float, target: Path, keep_source: bool = False, crf: int = 16,
+           source_rate: str | None = None, preset: str = "medium") -> None:
+    """Re-encode [start, start + duration) of the source to ``target`` in the clip format (see the
+    module docstring). Raises RuntimeError with ffmpeg's message when it fails. ``preset`` is
+    x264's speed preset: at a fixed CRF a faster one gives the same quality in a file about as large."""
+    if keep_source:
+        rate = source_rate or probe(source).get("r_frame_rate", "30/1")
+        filters = ["fps=" + rate]
+    else:
+        rate = "60000/1001"
+        filters = ["scale=1920:1080:flags=lanczos", "fps=" + rate]
+    cmd = ["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{duration:.3f}",
+           "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", ",".join(filters + ["format=yuv420p"]),
+           "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-profile:v", "high",
+           "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+           "-fps_mode", "cfr", "-r", rate, "-movflags", "+faststart", str(target)]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode or not target.exists():
+        raise RuntimeError(result.stderr.strip() or "ffmpeg wrote no file")
+
+
 def cut(source: Path, start: float, duration: float, camera: str, keep_source: bool, crf: int) -> int:
     if not source.exists():
         raise SystemExit(f"no source video at {source}")
@@ -69,21 +90,11 @@ def cut(source: Path, start: float, duration: float, camera: str, keep_source: b
     job_dir = JOBS_DIR / job
     job_dir.mkdir(parents=True)
     target = job_dir / "input.mp4"
-    if keep_source:
-        rate = info.get("r_frame_rate", "30/1")
-        filters = ["fps=" + rate]
-    else:
-        rate = "60000/1001"
-        filters = ["scale=1920:1080:flags=lanczos", "fps=" + rate]
-    cmd = ["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{duration:.3f}",
-           "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", ",".join(filters + ["format=yuv420p"]),
-           "-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-profile:v", "high",
-           "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-           "-fps_mode", "cfr", "-r", rate, "-movflags", "+faststart", str(target)]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode or not target.exists():
+    try:
+        encode(source, start, duration, target, keep_source, crf, info.get("r_frame_rate"))
+    except RuntimeError as exc:
         shutil.rmtree(job_dir, ignore_errors=True)
-        raise SystemExit(f"ffmpeg failed: {result.stderr.strip()}")
+        raise SystemExit(f"ffmpeg failed: {exc}") from None
     settings = dict(SETTINGS, camera=camera)
     (job_dir / "settings.json").write_text(json.dumps(settings))
     out = probe(target)
