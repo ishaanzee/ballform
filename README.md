@@ -70,6 +70,19 @@ uv run ballform-share --network tailscale
 
 Scan the QR code with the iPhone camera. The video still runs on the Mac; Tailscale is only the encrypted pipe. Use `--network lan` if both devices are on the same Wi-Fi.
 
+### jobs and disk space
+
+Clips are analyzed one at a time, in the order they were uploaded; a waiting clip shows how many are ahead of it. If the server is stopped mid-analysis, that clip is reported as interrupted and needs uploading again.
+
+Every upload, review video and report is kept in `data/jobs/` until you remove it. To see what a limit would remove, then remove it:
+
+```bash
+uv run ballform-clean-jobs --max-age-days 30 --max-gb 20            # dry run: lists the jobs
+uv run ballform-clean-jobs --max-age-days 30 --max-gb 20 --delete
+```
+
+`--max-age-days` removes jobs untouched for that long; `--max-gb` then removes the oldest until the folder is under that size. To have the server apply the same limits at startup and after each analysis, set `BALLFORM_JOBS_MAX_AGE_DAYS` and/or `BALLFORM_JOBS_MAX_GB`; with neither set it deletes nothing. Jobs referenced under `eval/` (label CSVs, staging, baselines, reruns), jobs with a `.keep` file in their folder and jobs from the last 24 hours are always kept.
+
 ## picking a camera profile
 
 | profile | use it for |
@@ -112,7 +125,8 @@ Camera movement changes apparent distances. Jerseys can look alike. Players over
 | `app/tracking.py` | multi-player IDs and jersey descriptors |
 | `app/reid.py` | identities repaired after tracking: arm, leg and shoe colour, uniform changes, lost players found again |
 | `app/vision.py` | wide-view detection, crops, court filtering, cuts |
-| `app/main.py` | local upload/job API |
+| `app/main.py` | local upload/job API and the one-at-a-time analysis queue |
+| `app/cleanup.py` | size/age cleanup of `data/jobs/` |
 
 ## tests
 

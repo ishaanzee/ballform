@@ -94,3 +94,29 @@ def test_without_marks_the_page_asks_for_the_whole_clip_calibration():
     # Too few marks to use: the whole clip is calibrated.
     few = harness(CLICKS[:2], court_auto=True)
     assert few["court_auto"] == "1" and "Fewer than 4 marks are not used" in few["status"]
+
+
+def poll_harness(replies):
+    command = ["node", str(ROOT / "tests" / "app_js_poll_harness.js"), str(ROOT), json.dumps(replies)]
+    return json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_status_poll_reconnects_with_backoff_and_resumes_after_a_reload():
+    interrupted = {"status": "failed", "progress": 0, "message": "The server restarted.", "error": "Interrupted"}
+    queued = {"status": "queued", "progress": 0, "message": "Queued: 1 analysis ahead of this one"}
+    # The page was reloaded with a job in progress: it polls that job again, through network
+    # errors and a non-JSON 503, then carries on from the server's answer.
+    page = poll_harness(["drop", "drop", 503, "drop", queued, interrupted])
+    assert page["waits"] == [1000, 2000, 4000, 8000, 1000]  # backoff, then the usual second
+    assert page["shown"][1].startswith("Reconnecting to the Mac") and "next in 1s" in page["shown"][1]
+    assert page["shown"][5:] == [queued["message"], "The server restarted.", "The server restarted."]
+    assert page["error"] and not page["retryHidden"] and page["stored"] == {}
+    # It never gives up while the Mac is unreachable; the wait is capped and a way out appears.
+    down = poll_harness(["drop"] * 9)
+    assert down["waits"] == [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000]
+    assert not down["error"] and not down["retryHidden"] and down["stored"] == {"ballform-job:local": "reloadedjob1"}
+    assert {"online", "visibilitychange"} <= set(down["listeners"])
+    # A job the server does not know is an error, not something to retry.
+    gone = poll_harness([{"http": 404, "detail": "Job not found"}])
+    assert gone["shown"][-1] == "Job not found" and gone["waits"] == [] and gone["stored"] == {}

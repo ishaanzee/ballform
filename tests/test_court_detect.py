@@ -195,3 +195,17 @@ def test_the_whole_clip_calibration_says_why_it_found_no_court(tmp_path):
     assert "court_landmarks" not in picked and "none of the 3 frames" in picked["rejected"]
     unreadable = ClipCalibration(tmp_path / "missing.mp4", total=90, fps=30., width=640, height=360, workers=1)
     assert unreadable.finish(wait_s=5)["rejected"] == "no frames were read"
+
+
+def test_clip_calibration_logs_why_it_could_not_start(tmp_path, monkeypatch, caplog):
+    import multiprocessing
+
+    def no_pool(_method):
+        raise OSError("no more processes")
+
+    monkeypatch.setattr(multiprocessing, "get_context", no_pool)
+    with caplog.at_level("WARNING"):
+        clip = ClipCalibration(tmp_path / "clip.mp4", total=90, fps=30., width=640, height=360, workers=1)
+    assert "no more processes" in clip.error
+    record = next(r for r in caplog.records if "Court calibration workers" in r.getMessage())
+    assert "clip.mp4" in record.getMessage() and record.exc_info

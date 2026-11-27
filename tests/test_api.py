@@ -12,7 +12,144 @@ import app.main as main
 def client(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "ACCESS_TOKEN", "")
     monkeypatch.setattr(main, "JOBS_DIR", tmp_path)
-    return TestClient(main.app)
+    client = TestClient(main.app)
+    post = client.post
+
+    def post_and_wait(*args, **kwargs):
+        response = post(*args, **kwargs)
+        main.JOB_QUEUE.join()  # jobs run on the analysis thread; these tests look at what it was given
+        return response
+
+    client.post = post_and_wait
+    return client
+
+
+@pytest.fixture
+def live(monkeypatch, tmp_path):
+    """A client that does not wait for the analysis thread, and jobs that run until released."""
+    import threading
+    monkeypatch.setattr(main, "ACCESS_TOKEN", "")
+    monkeypatch.setattr(main, "JOBS_DIR", tmp_path)
+    release, order = threading.Event(), []
+
+    def fake_analyze(input_path, *_args, **_kwargs):
+        order.append(input_path.parent.name)
+        assert release.wait(30)
+        return {"shots": []}
+
+    monkeypatch.setattr(main, "analyze_video", fake_analyze)
+    client = TestClient(main.app)
+    client.release, client.order = release, order
+    yield client
+    release.set()
+    main.JOB_QUEUE.join()
+
+
+def submit(client) -> str:
+    response = client.post("/api/jobs", files={"video": ("shot.mp4", b"video", "video/mp4")})
+    assert response.status_code == 202
+    return response.json()["job_id"]
+
+
+def wait_for(condition, seconds=10):
+    import time
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(.01)
+
+
+def test_jobs_run_one_at_a_time_in_submission_order_and_report_their_place(live):
+    jobs = [submit(live) for _ in range(3)]
+    wait_for(lambda: live.get(f"/api/jobs/{jobs[0]}").json()["status"] == "running")
+    states = [live.get(f"/api/jobs/{job}").json() for job in jobs]
+    assert [state["status"] for state in states] == ["running", "queued", "queued"]
+    assert [state["queue_position"] for state in states] == [0, 1, 2]
+    assert "1 analysis ahead" in states[1]["message"] and "2 analyses ahead" in states[2]["message"]
+    assert live.order == jobs[:1]  # the others have not started
+    live.release.set()
+    wait_for(lambda: all(live.get(f"/api/jobs/{job}").json()["status"] == "complete" for job in jobs))
+    assert live.order == jobs
+    assert live.get(f"/api/jobs/{jobs[2]}").json()["queue_position"] == 0
+
+
+def test_requests_are_answered_while_jobs_run_and_wait(live):
+    import threading
+    import time
+    # More waiting jobs than the request threadpool has threads (40): before, each held one.
+    jobs = [submit(live) for _ in range(45)]
+    wait_for(lambda: live.order == jobs[:1])
+    (main.JOBS_DIR / jobs[0] / "annotated.mp4").write_bytes(b"video")
+    names = {thread.name for thread in threading.enumerate()}
+    assert sum(name == "ballform-analysis" for name in names) <= 1
+    started = time.monotonic()
+    for _ in range(20):
+        assert live.get(f"/api/jobs/{jobs[-1]}").json()["queue_position"] == 44
+        assert live.get(f"/api/jobs/{jobs[0]}/video").content == b"video"
+    assert time.monotonic() - started < 5
+
+
+def test_a_job_that_raises_outside_the_analysis_does_not_stop_the_queue(live, monkeypatch, caplog):
+    real_run = main._run
+    monkeypatch.setattr(main, "_run", lambda job_id, *args, **kwargs: (
+        real_run(job_id, *args, **kwargs) if live.order else (live.order.append(job_id), 1 / 0)))
+    live.release.set()
+    with caplog.at_level("ERROR", logger="uvicorn.error"):
+        first, second = submit(live), submit(live)
+        wait_for(lambda: live.get(f"/api/jobs/{second}").json()["status"] == "complete")
+    assert live.get(f"/api/jobs/{first}").json()["error"] == "ZeroDivisionError"
+    assert any(first in record.getMessage() and record.exc_info for record in caplog.records)
+
+
+def test_after_a_restart_an_unfinished_job_is_reported_as_interrupted(live):
+    running, queued = submit(live), submit(live)
+    wait_for(lambda: live.order == [running])
+    # A restart loses the in-memory state; the job folders are all that is left.
+    saved = dict(main.STATE)
+    main.STATE.clear()
+    try:
+        for job in (running, queued):
+            state = live.get(f"/api/jobs/{job}").json()
+            assert state["status"] == "failed" and state["error"] == "Interrupted"
+            assert "restarted" in state["message"]
+        assert live.get("/api/jobs/neveruploaded").status_code == 404
+    finally:
+        main.STATE.update(saved)
+
+
+def test_an_analysis_cut_off_by_shutdown_is_interrupted_not_a_saved_failure(client, monkeypatch, tmp_path):
+    import threading
+    stopping = threading.Event()
+    monkeypatch.setattr(main, "STOPPING", stopping)
+
+    def killed_by_shutdown(*_args, **_kwargs):
+        stopping.set()
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(main, "analyze_video", killed_by_shutdown)
+    cut_off, never_started = submit(client), submit(client)
+    assert not (tmp_path / cut_off / main.ERROR_FILE).exists()
+    main.STATE.pop(cut_off)
+    main.STATE.pop(never_started)
+    for job in (cut_off, never_started):
+        state = client.get(f"/api/jobs/{job}").json()
+        assert state["status"] == "failed" and state["error"] == "Interrupted" and "restarted" in state["message"]
+    assert not main.WAITING
+
+
+def test_after_a_restart_finished_and_failed_jobs_keep_their_outcome(client, monkeypatch, tmp_path):
+    def broken_analyze(*_args, **_kwargs):
+        raise ValueError("no frames in this video")
+
+    monkeypatch.setattr(main, "analyze_video", broken_analyze)
+    failed = submit(client)
+    assert client.get(f"/api/jobs/{failed}").json()["status"] == "failed"
+    (tmp_path / "donejob").mkdir()
+    (tmp_path / "donejob" / "result.json").write_text(json.dumps({"shots": []}))
+    main.STATE.pop(failed)
+    state = client.get(f"/api/jobs/{failed}").json()
+    assert (state["status"], state["error"], state["message"]) == ("failed", "ValueError", "no frames in this video")
+    assert client.get("/api/jobs/donejob").json() == {"status": "complete", "progress": 1, "result": {"shots": []}}
 
 
 def test_upload_forwards_game_options(client, monkeypatch):

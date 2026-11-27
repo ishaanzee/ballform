@@ -250,3 +250,16 @@ def test_review_video_uses_opencv_without_ffmpeg(tmp_path, monkeypatch):
     destination = tmp_path / "annotated.mp4"
     assert _render(_review_clip(tmp_path), destination) == "mp4v"
     assert _frame_count(destination) == 3
+
+
+def test_a_failed_gpu_check_is_logged_and_falls_back_to_the_cpu(monkeypatch, caplog):
+    import torch
+
+    def broken():
+        raise RuntimeError("Metal is unavailable")
+
+    monkeypatch.setattr(torch.backends.mps, "is_available", broken)
+    with caplog.at_level("WARNING"):
+        assert analyzer._device() == "cpu"
+    record = next(r for r in caplog.records if "CPU" in r.getMessage())
+    assert record.exc_info and "Metal is unavailable" in str(record.exc_info[1])
