@@ -233,15 +233,15 @@ def test_frames_skipped_for_no_players_are_not_counted_as_forced_side_crops(monk
     assert [c[4] for c in vision.ball_candidates] == [0]
 
 
-def test_filter_is_on_for_fixed_cameras_and_the_switch_overrides(monkeypatch):
+def test_filter_is_on_for_every_profile_and_the_switch_turns_it_off(monkeypatch):
     from app.ball_select import ENV, enabled
 
     monkeypatch.delenv(ENV, raising=False)
-    assert enabled("courtside") and enabled("elevated") and not enabled("moving") and not enabled()
+    assert enabled("courtside") and enabled("elevated") and enabled("moving") and enabled()
     monkeypatch.setenv(ENV, "1")
     assert enabled("moving") and enabled()
     monkeypatch.setenv(ENV, "0")
-    assert not enabled("courtside")
+    assert not enabled("courtside") and not enabled("moving") and not enabled()
 
 
 def test_a_faint_native_ball_does_not_start_a_track_with_the_filter_on():

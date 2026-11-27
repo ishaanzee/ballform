@@ -1,8 +1,10 @@
 """Ball choice that will not hold a still false 'ball'.
 
-On by default for the fixed-camera profiles, where a spare ball lying beside the court held the
-track through every shot of one video (qi4i, 2026-11-27), and opt-in for a moving camera;
-BALLFORM_STATIC_BALL_FILTER=1 or 0 turns it on or off for every profile.
+On by default for every game profile; BALLFORM_STATIC_BALL_FILTER=0 turns it off. On fixed
+cameras a spare ball lying beside the court held the track through every shot of one video
+(qi4i). On a moving camera a full rerun of every broadcast set with the filter off and on
+(2026-11-27, docs/game-mode.md) found 9 more of 484 dev shots and 4 more of 304 holdout shots
+and lost none, for 2 more false shots on each.
 
 The frame loop's tracker (vision.CourtVision.detect) keeps one ball and gates new candidates
 around it, so an object the detector calls a ball that never moves (crowd at the top edge, a
@@ -44,9 +46,8 @@ BALL_IN_BASKET = 2
 
 
 def enabled(profile: str | None = None) -> bool:
-    """Whether the filter runs for this camera profile: the switch when set, else fixed cameras only."""
-    setting = os.environ.get(ENV)
-    return setting == "1" if setting in {"0", "1"} else profile in vision.COURT_PROFILES
+    """Whether the filter runs: on for every camera profile unless the switch is "0"."""
+    return os.environ.get(ENV) != "0"
 
 
 def candidates_from(region_objects, width: int, height: int, frame_no: int, time_s: float):

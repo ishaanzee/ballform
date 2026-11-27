@@ -108,7 +108,7 @@ Deeper write-ups, with the measurements behind them:
 
 ## limits
 
-Camera movement changes apparent distances. Jerseys can look alike. Players overlap. The ball can be hidden for exactly the frames that matter. Passes and slow-motion edits can resemble shots. Cuts reset tracking. On NBA broadcast clips from games it was never tuned on, it finds 80–83% of shots, 83–93% of its shots are real, and its make/miss calls are right 92–96% of the time ([measured accuracy](docs/game-mode.md#measured-accuracy), three blind holdouts). On fixed-camera amateur footage it finds 39 of 44 shots on five videos that were also used to tune it, and 19 of 48 on clips it was never tuned on, so expect the lower figure on new footage. Treat it as a review assistant, not an oracle.
+Camera movement changes apparent distances. Jerseys can look alike. Players overlap. The ball can be hidden for exactly the frames that matter. Passes and slow-motion edits can resemble shots. Cuts reset tracking. On NBA broadcast clips from games it was never tuned on, it finds 82–84% of shots, 84–94% of its shots are real, and its make/miss calls are right 96–99% of the time ([measured accuracy](docs/game-mode.md#measured-accuracy), three blind holdouts). On fixed-camera amateur footage it finds 39 of 44 shots on five videos that were also used to tune it, and 19 of 48 on clips it was never tuned on, so expect the lower figure on new footage. Treat it as a review assistant, not an oracle.
 
 ## code map
 
