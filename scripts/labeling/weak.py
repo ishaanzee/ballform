@@ -567,6 +567,21 @@ def plan_game(game: pbp.Game, all_plays: list[pbp.Play], timeline: dict, cuts_fo
     return rows, {**info, "drops": counts}
 
 
+def without_repeats(frames, fps: float, same: float = 0.3):
+    """Frames with repeats of the previous frame taken out, and the frame rate that leaves. A
+    30 fps source cut to 59.94 fps shows every frame twice; the cut test compares a frame's
+    change with the median change around it, which is then zero, so every fast pan read as a
+    cut (52 of 138 clips of the first full game). A clip with few repeats comes back unchanged."""
+    import numpy as np
+    if len(frames) < 4:
+        return frames, fps
+    change = np.abs(frames[1:].astype(np.int16) - frames[:-1].astype(np.int16)).mean(axis=(1, 2))
+    keep = np.concatenate([[True], change > same])
+    if keep.mean() > 0.8:
+        return frames, fps
+    return frames[keep], fps * float(keep.mean())
+
+
 def cut_clip(source: Path, row: dict, jobs_dir: Path) -> str | None:
     """Cut one row's clip into its job folder and check it for camera cuts. Returns a drop
     reason, or None when the job is ready (or already was)."""
@@ -581,6 +596,7 @@ def cut_clip(source: Path, row: dict, jobs_dir: Path) -> str | None:
             shutil.rmtree(job_dir, ignore_errors=True)
             return "encode_failed"
         fps, first, frames = clips.small_frames(tmp)
+        frames, fps = without_repeats(frames, fps)
         if any(clips.is_cut(r) for r in clips.analyze_cuts(frames, fps)):
             shutil.rmtree(job_dir, ignore_errors=True)
             return "cut_in_clip"
@@ -602,7 +618,8 @@ def process_game(event: str, allow_excluded: bool = False, workers: int = 6, kee
     status = json.loads(path.read_text()) if path.exists() else {"event": event}
     if status.get("done") and not (retry_no_video and (status.get("skipped") or "").startswith("no NBA-channel")):
         return status
-    status.pop("skipped", None)
+    for stale in ("skipped", "done", "finished"):  # a retried game starts over
+        status.pop(stale, None)
 
     def finish(**fields) -> dict:
         status.update(fields, done=True, finished=time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -879,6 +896,8 @@ def cmd_analyze(args) -> int:
     for row in order:
         if args.limit and done >= args.limit:
             break
+        if args.minutes and done and time.time() - started + (time.time() - started) / done > args.minutes * 60:
+            break  # the next clip would run past the turn
         job = row["job_id"]
         if (runs / job / "result.json").exists():
             continue
@@ -1212,6 +1231,8 @@ def main(argv: list[str] | None = None) -> int:
     a = sub.add_parser("analyze", help="run Ballform on weak clips (one process)")
     a.add_argument("--runs", type=Path, default=EVAL_DIR / "runs-weak")
     a.add_argument("--limit", type=int, default=0, help="stop after this many new clips")
+    a.add_argument("--minutes", type=float, default=0.,
+                   help="stop before a clip that would run past this many minutes (a turn under a shared GPU lock)")
     a.add_argument("--balanced", action="store_true",
                    help="take misses and makes in turn (the uploads are mostly makes), instead of a plain shuffle")
     s = sub.add_parser("score", help="Ballform's saved results against the weak rows")
