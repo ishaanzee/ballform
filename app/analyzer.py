@@ -46,6 +46,7 @@ from app.ball_select import (CandidateCourtVision, StaticBallFilter, candidates_
                              enabled as static_ball_filter_enabled, select as select_ball)
 from app.pose import EXPORT_SHAPES, CoreMLPose, TorchPose, export_path
 from app.form_match import match as match_players
+from app.form_loop import DetectionMemo, DetectorPool, IdleSchedule, form_frames
 from app.form_signature import shot_signatures
 from app.possession import decode_handlers
 from app.trajectory import floor_trajectories, measure, trajectories_json
@@ -202,6 +203,25 @@ def _pipeline_request() -> str:
     request = os.environ.get("BALLFORM_FRAME_PIPELINE", "auto")
     if request not in {"auto", "1", "2"}:
         raise ValueError("BALLFORM_FRAME_PIPELINE must be 'auto', '1', or '2'.")
+    return request
+
+
+def _form_idle_stride() -> int:
+    """BALLFORM_FORM_IDLE_STRIDE: 1 (default) reads every frame with the detector; 2 reads every
+    second frame while the shooter's arms and the ball are down (form_loop.IdleSchedule), which
+    moves some measurements (docs/form-validation.md)."""
+    request = os.environ.get("BALLFORM_FORM_IDLE_STRIDE", "1")
+    if request not in {"1", "2"}:
+        raise ValueError("BALLFORM_FORM_IDLE_STRIDE must be '1' or '2'.")
+    return int(request)
+
+
+def _form_detectors() -> str:
+    """BALLFORM_FORM_DETECTORS: detector sessions form mode reads ahead with. 'auto' (default)
+    is two, or one with the idle schedule, whose results were measured with one."""
+    request = os.environ.get("BALLFORM_FORM_DETECTORS", "auto")
+    if request not in {"auto", "1", "2"}:
+        raise ValueError("BALLFORM_FORM_DETECTORS must be 'auto', '1' or '2'.")
     return request
 
 
@@ -1097,7 +1117,30 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                       and ball_model.backend in {"coreml", "mlx"} and device == "mps" else 1) if pipeline_request == "auto" else int(pipeline_request)
     prefetch_detector = None
     pipeline_fallback = None
-    if pipeline_depth == 2:
+    # Form mode overlaps the detector with the pose model too (app/form_loop.py). It has no
+    # side crops, so the one detector session serves the second thread.
+    form_overlap = (not game_mode and isinstance(ball_model, BasketballDetector)
+                    and (pipeline_depth == 2 or (pipeline_request == "auto" and ball_model.backend in {"coreml", "mlx"})))
+    form_schedule = IdleSchedule(_form_idle_stride()) if form_overlap and _form_idle_stride() > 1 else None
+    form_memo = None
+    form_detectors = [ball_model]
+    if form_overlap:
+        pipeline_depth = 2
+        sessions = _form_detectors()
+        if sessions == "2" or (sessions == "auto" and form_schedule is None):
+            # A second session (the one game mode prefetches with) reads the frame after next:
+            # one session leaves the GPU idle while its call is on the CPU.
+            try:
+                form_detectors.append(_basketball_detector("prefetch", loaded_models, backend=ball_model.backend)[1])
+                pipeline_depth = 3
+            except Exception as exc:
+                if sessions == "2":
+                    raise
+                pipeline_fallback = f"Second detector session initialization failed: {type(exc).__name__}: {exc}"
+                logging.warning("%s; reading one frame ahead", pipeline_fallback, exc_info=True)
+        if os.environ.get("BALLFORM_FORM_REUSE", "1") != "0":
+            form_memo = DetectionMemo.for_clip(input_path, ball_model)
+    elif pipeline_depth == 2:
         if not game_mode or not isinstance(ball_model, BasketballDetector):
             raise ValueError("Two-frame inference requires the basketball-trained game detector.")
         try:
@@ -1191,7 +1234,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     elif auto_rim and profile in COURT_PROFILES:
         report(.06, "Looking for the hoop")
         try:
-            fallback_rims, rim_tile_search = fixed_hoop_candidates(
+            fallback_rims, rim_tile_search = (form_memo.hoop_search if form_memo else fixed_hoop_candidates)(
                 input_path, _basketball_detector("ball", loaded_models)[1])
         except Exception as exc:  # Per-frame detection still runs without it.
             rim_detection_error = f"{type(exc).__name__}: {exc}"
@@ -1201,6 +1244,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     handler_tracker = BallHandlerTracker(width / height) if game_mode else None
     prefetch_ball_seconds = 0.0
     prefetched_frames = 0
+    form_pose_seconds = 0.0
     prefetch_waits: dict[int, float] = {}
     stage_started = time.perf_counter()
     with ExitStack() as resources:
@@ -1213,8 +1257,16 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         prefetch_executor = (resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="ballform-next-frame"))
                              if prefetch_detector else None)
         frame_no = -1
-        for frame_no, frame, prefetched_objects, prefetch_seconds in _sampled_frames(
-                capture, stride, prefetch_detector, prefetch_executor, prefetch_waits):
+        if form_overlap:
+            frame_source = form_frames(
+                capture, stride, DetectorPool(form_detectors, form_memo).detect,
+                resources.enter_context(ThreadPoolExecutor(max_workers=len(form_detectors),
+                                                           thread_name_prefix="ballform-form-detector")),
+                form_schedule, prefetch_waits, ahead=len(form_detectors))
+            resources.callback(frame_source.close)   # stops the decoder before the capture is released
+        else:
+            frame_source = _sampled_frames(capture, stride, prefetch_detector, prefetch_executor, prefetch_waits)
+        for frame_no, frame, prefetched_objects, prefetch_seconds in frame_source:
             if prefetched_objects is not None:
                 prefetched_frames += 1
                 prefetch_ball_seconds += prefetch_seconds
@@ -1257,23 +1309,31 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             else:
                 x1, y1, x2, y2 = 0, 0, width, height
                 if isinstance(ball_model, BasketballDetector):
-                    objects = ball_model.detect(frame) or []
-                    form_rims = rim_candidates(objects)
-                    found = ball_candidates_from([(0, 0, width, height, objects)], width, height, frame_no, time_s)
-                    ball = select_ball([candidate for candidate, _, _ in found], previous_ball, prior_ball, frame_no, time_s)
-                    shooter = _lead_player(objects, shooter) or shooter
+                    # Read a frame ahead on the detector's thread, or here when not overlapped.
+                    # None: a frame the idle schedule skipped, which keeps the last rims and shooter.
+                    objects = prefetched_objects if form_overlap else ball_model.detect(frame) or []
+                    ball = None
+                    if objects is not None:
+                        form_rims = rim_candidates(objects)
+                        found = ball_candidates_from([(0, 0, width, height, objects)], width, height, frame_no, time_s)
+                        ball = select_ball([candidate for candidate, _, _ in found], previous_ball, prior_ball, frame_no, time_s)
+                        shooter = _lead_player(objects, shooter) or shooter
                     if shooter is not None:
                         pose_window = x1, y1, x2, y2 = _pose_window(shooter, pose_window, width, height)
                 else:
                     ball = _track_ball(ball_model, frame, previous_ball, prior_ball, frame_no, time_s, width, height)
                 rgb = np.ascontiguousarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
+                pose_started = time.perf_counter()
                 result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), int(time_s * 1000))
+                form_pose_seconds += time.perf_counter() - pose_started
                 for pose_landmarks in result.pose_landmarks:
                     # Back from the crop to fractions of the whole frame.
                     landmark_map = {i: ((x1 + float(v.x) * (x2 - x1)) / width, (y1 + float(v.y) * (y2 - y1)) / height,
                                         float(v.visibility or 0)) for i, v in enumerate(pose_landmarks)}
                     landmark_maps.append(landmark_map)
                     players.append(PoseFrame(frame_no, time_s, {name: landmark_map[idx] for idx, name in POSE_NAMES.items()}))
+                if form_schedule:
+                    form_schedule.observe(time_s, players[0].landmarks if players else None, ball, objects is not None)
             poses.extend(players)
             handler = handler_tracker.update(players, ball, time_s) if handler_tracker else None
             player_frames.append({"frame": frame_no, "time_s": time_s, "players": players,
@@ -1459,6 +1519,19 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         ],
         "annotated_video": "annotated.mp4",
     }
+    if not game_mode:
+        # Detector and pose seconds are work on two threads that overlap; the wait is how long
+        # the frame loop stood still for the detector.
+        result["performance"]["form_loop"] = {
+            "detector_overlapped": form_overlap, "detector_sessions": len(form_detectors), "frames": processed,
+            "detector_frames": (prefetched_frames if form_overlap
+                                else processed if isinstance(ball_model, BasketballDetector) else 0),
+            "detector_seconds": round(prefetch_ball_seconds, 2), "pose_seconds": round(form_pose_seconds, 2),
+            "detector_wait_seconds": round(sum(prefetch_waits.values()), 2),
+            # Frames whose objects came from an earlier job on the same file (form_loop.DetectionMemo).
+            "detector_frames_reused": form_memo.reused if form_memo else 0,
+            "idle_stride": form_schedule.stride if form_schedule else 1,
+            "detector_frames_skipped_idle": form_schedule.skipped if form_schedule else 0}
     if mode == "form_match":
         tilt = camera_tilt(input_path, poses)
         signatures = shot_signatures(poses, width / height, handedness, tilt or 0.0)

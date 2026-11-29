@@ -123,6 +123,7 @@ Camera movement changes apparent distances. Jerseys can look alike. Players over
 | `app/court_map.py` | top-down court map of each tracked player, from the saved floor trajectories |
 | `app/form_signature.py`, `form_match.py`, `form_db.json` | free-throw measurements from pose, player templates and matching |
 | `app/camera_tilt.py` | camera roll from upright edges in the scene, to level the free-throw measurements |
+| `app/form_loop.py` | form mode and the player match: detector, pose and decoding on separate threads, detections reused between jobs on one clip |
 | `scripts/formdb/build.py` | builds the player templates from broadcast free throws |
 | `app/tracking.py` | multi-player IDs and jersey descriptors |
 | `app/reid.py` | identities repaired after tracking: arm, leg and shoe colour, uniform changes, lost players found again |

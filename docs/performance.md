@@ -86,3 +86,96 @@ What a person waits on besides per-frame inference: the server coming up, the up
 - The labeling tools: scorebug OCR already reads frames in parallel processes and caches each frame's text, the cut scan and the play-by-play are cached, and contact sheets step through the clip rather than seek. On a staged 300 s broadcast video: cutting a 7 s clip 18-22 s (the x264 encode, whose settings define the clips), the cut check 2.3-3.7 s, an overview sheet 4.3-6.2 s, a release or rim sheet 1.6-3.2 s. Scorebug OCR and the play-by-play fetch were not timed: no full-game video is on disk and Apple Vision is not installed in the project environment.
 - Entry points: `ballform-eval --help` 0.7 s, `ballform-report --help` 0.6 s, `ballform-share --help` 0.4 s, `ballform-clean-jobs --help` 0.1 s (medians of seven, busy machine); none imports a model library.
 - What the page fetches: the result arrives inside the status poll that reports completion (22 KB), the court map is 20 KB (2-10 ms once the files are in the cache) and the video streams.
+
+## form mode and the player match
+
+Both run two models on every analyzed frame: the basketball detector on the GPU (MLX, about 28 ms a call) and MediaPipe pose on the CPU (XNNPACK), shown the part of the frame around the shooter. Form mode uses the lite pose model, the player match the heavy one its templates were measured with. Until 2026-11-28 the two ran one after the other on the frame loop's thread.
+
+**Where the time went** (2026-11-28, 30 s clips of 900 analyzed frames, cProfile and per-stage timers, on a machine other jobs were also using; on an idle one the same form job took 42.1 s, 37.5 s of it the frame loop):
+
+| stage | form mode, 03N_a | player match, U3A_a |
+|---|---|---|
+| basketball detector, per frame | 25.6 s (27 ms) | 32.8 s (36 ms) |
+| MediaPipe pose, per frame | 7.7 s (8.5 ms, lite) | 48.9 s (54 ms, heavy) |
+| net flow at the rim | 1.3 s | not separated |
+| decoding | 1.0 s | 0.7 s |
+| colour conversions, crop, ball and shooter choice | 0.3 s | not separated |
+| hoop search before the loop (6 seeks and 6 full frames, then 36 zoomed tiles when those show no steady hoop) | 1.3 s with the tiles | 0.5 s without |
+| scoring | 2.4 s, 1.9 s of it the rep finder's running median | 2.2 s, 1.9 s of it the same median |
+| signatures and camera tilt (the match itself takes milliseconds) | | 2.4 s, 1.9 s of it the same median again |
+| review video | 2.0 s | 2.3 s |
+| whole job | 44.2 s under the profiler | 107.5 s |
+
+The detector was about 60% of a form job and 70% of its frame loop, and nothing else ran while it did. The match is slower for one reason: the heavy pose model costs six times the lite one on the CPU, and it too waited for the detector. A `sample` of the process shows the CPU side as XNNPACK kernels and little else; decoding, colour conversion and cropping are a few percent.
+
+**What changed, all without changing a measurement** (`app/form_loop.py`):
+
+- The detector reads ahead on its own threads while the pose model reads the current frame, and frames are decoded on another thread. Two detector sessions take alternate frames, two frames ahead (the second session is the one game mode prefetches with): a single session leaves the GPU idle while its call is on the CPU. Frames are consumed in source order and every detector call sees the image it saw before, so the frame loop's measurements (ball, poses, rims, net flow) are bit for bit the same ([form-validation.md](form-validation.md) lists the clips this was checked on). A frame now costs what the detector costs; with one session the loop stands waiting for it 13 to 18 ms of every frame, which is how much slower the pose model could be before it mattered. The decoding thread was not timed on its own: it can only matter when the loop is not waiting for the detector, as in a second job on a clip. `BALLFORM_FORM_DETECTORS=1` uses one session; `BALLFORM_FRAME_PIPELINE=1` goes back to one model at a time.
+- The rep finder's running median is one array operation instead of one call per frame: scoring fell from 0.7 s to under 0.1 s (from 3.6 s to 0.2 s while the machine was loaded).
+- A second job on the same file in the same server process (the player match after the form review, the other shooting hand, a rim marked after a first look) reads the detector's objects back instead of running the detector again, and skips the hoop search. The file is recognised by its SHA-256, one clip is kept, in memory only. `BALLFORM_FORM_REUSE=0` turns it off.
+
+Reports record this under `performance.form_loop`: the number of detector sessions, detector and pose seconds (work on separate threads, which overlap), the seconds the loop waited for the detector, and frames reused or skipped.
+
+**Measured.** Every timing below was taken under the machine-wide GPU lock, but on a machine whose CPU other jobs were using, heavily for most runs (12 cores; the load average is given with each table). Where it was loaded the seconds are upper bounds and the ratios are what to read. Before and after ran as alternating pairs, each code version in its own warm process.
+
+Form mode, whole 30 s clips, each pair on its own row (load average 7 to 60):
+
+| clip | job before | after, one detector session | after, two sessions (the default) | frame loop before / one session / two | load average during: before / one / two | measurements |
+|---|---|---|---|---|---|---|
+| 03N_a, 1280×720 at 30 fps | 42.5 s | 29.6 s, 1.44x | 26.4 s, 1.61x | 37.9 s / 25.8 s / 22.6 s | 14 / 13 / 10 | identical |
+| 03N_a, 1280×720 at 30 fps | 69.5 s | 42.6 s, 1.63x | not run | 54.1 s / 29.8 s | 55 / 58 | identical |
+| U3A_a, 1280×720 at 30 fps | 44.2 s | 34.1 s, 1.30x | 37.0 s, 1.20x | 40.7 s / 25.9 s / 26.1 s | 7 / 13 / 54 | identical |
+| U3A_a, 1280×720 at 30 fps | 61.3 s | 41.9 s, 1.46x | not run | 46.8 s / 29.7 s | 60 / 55 | identical |
+| qU4_b, 1920×1080 at 30 fps | 62.4 s | 32.1 s, 1.95x | 29.8 s, 2.09x | 53.0 s / 25.6 s / 23.2 s | 52 / 33 / 24 | identical |
+| qU4_b, 1920×1080 at 30 fps | 78.2 s | 44.7 s, 1.75x | not run | 52.5 s / 29.6 s | 48 / 54 | identical |
+| FSa_a, 1920×1080 at 60 fps | 48.0 s | 32.2 s, 1.49x | 29.2 s, 1.65x | 40.6 s / 25.8 s / 22.8 s | 15 / 12 / 9 | identical |
+| median of the pairs | | 1.49x (1.30 to 1.95), 7 pairs | 1.63x (1.20 to 2.09), 4 pairs | | | |
+
+Form mode, the first 8 s of four clips, so that several pairs fit in one hold of the lock (3 to 4 pairs a clip for the overlap, 3 to 4 for the second session, 2 to 3 for the second job; load average 29 to 122; the measurements were identical in every run; seconds are medians, the ratio is the median of the paired ratios):
+
+| 8 s cut | before | after, one detector session | after, two sessions (the default) | second job on the clip | frame loop, ms a frame: before / one session / two / second job |
+|---|---|---|---|---|---|
+| 03N_a, 720p at 30 fps | 16.9 s | 12.1 s, 1.42x | 10.8 s, 1.57x | 7.0 s, 2.44x | 50 / 33 / 28 / 19 |
+| U3A_a, 720p at 30 fps | 17.1 s | 11.7 s, 1.46x | 10.6 s, 1.59x | 6.7 s, 2.72x | 51 / 34 / 28 / 18 |
+| qU4_b, 1080p at 30 fps | 16.9 s | 13.2 s, 1.46x | 13.8 s, 1.44x | 8.0 s, 2.56x | 50 / 33 / 28 / 19 |
+| FSa_a, 1080p at 60 fps | 17.8 s | 12.1 s, 1.43x | 12.1 s, 1.49x | 7.8 s, 2.83x | 51 / 32 / 28 / 16 |
+| all pairs (median) | | 1.43x over 13 pairs | 1.53x over 13 pairs | 2.82x over 9 pairs | |
+
+With one session the frame loop went from the detector's time plus the pose model's to the detector's alone, about 1.5x; the job gains less (1.42 to 1.46x by clip) because the hoop search and the review video are untouched. A second job on the same clip does not run the detector at all and is bound by the pose model: 16 to 19 ms a frame, and the job is 2.4 to 2.8x as fast as the first one was before.
+
+The pairs taken while the machine was nearly idle (load average 9 to 15) are the ones to compare with the 42.1 s baseline of 2026-11-28: 03N_a took 42.5 s before, 29.6 s with one session and 26.4 s with two (frame loop 37.9, 25.8 and 22.6 s); FSa_a took 48.0 s before, 32.2 s with one session and 29.2 s with two (frame loop 40.6, 25.8 and 22.8 s). The second detector session is worth the difference between the last two numbers: on the nearly idle machine the frame loop went from 28.7 to 25.2 ms a frame on 03N_a and 28.7 to 25.3 ms a frame on FSa_a, and on the 8 s cuts with the CPU contended from 32 to 34 ms a frame to 28 ms (the job from 1.43x the old one to 1.53x). The detector gives the same objects from either session, and the measurements were identical in every run.
+
+The player match is bound by the heavy pose model, so it gains the detector's share and no more, and the second detector session does nothing for it. How much that share is depends on what else the CPU is doing: on the 8 s cuts the pose model took 60 to 195 ms a frame against the detector's 36 to 45 ms:
+
+| 8 s cut, player match | job before | job after | frame loop, ms a frame: before / after | measurements |
+|---|---|---|---|---|
+| U3A_a, 720p at 30 fps | 63.1 s | 54.9 s, 1.15x | 224 / 199 | identical |
+| qU4_b, 1080p at 30 fps | 74.8 s | 54.5 s, 1.37x | 239 / 174 | identical |
+| FSa_a, 1080p at 60 fps | 78.8 s | 80.2 s, 0.98x | 240 / 276 | identical |
+| HAz_a, 720p at 30 fps | 25.9 s | 19.0 s, 1.36x | 97 / 70 | identical |
+| all pairs (median of 4; range) | | 1.26x (0.98 to 1.37) | | |
+
+Whole 30 s clips in the player match, at a load average of 25 to 56:
+
+| clip | pairs | job before | job after | frame loop, ms a frame: before / after | pose model, ms a frame: before / after | load average during: before / after | measurements |
+|---|---|---|---|---|---|---|---|
+| U3A_a, 1280×720 at 30 fps | 1 | 195.1 s | 56.0 s, 3.48x | 205 / 58 | 167 / 57 | 56 / 25 | identical |
+
+Read the pose column before the ratio: where the pose model ran at different speeds in the two runs of a pair, the load changed between them and the ratio is not the change's. What holds in every run is the structure: after the change the frame loop costs what the pose model costs, and before it cost that plus the detector's 36 to 45 ms.
+
+**An option that trades accuracy: `BALLFORM_FORM_IDLE_STRIDE=2`.** While the shooter's arms and the ball have been below the shoulders for half a second, the detector reads every second frame; the pose model still reads every frame, and the first frame with an arm or the ball above the shoulders, no pose or no ball seen puts the detector back on every frame (`form_loop.IdleSchedule`). It runs with one detector session, as it was measured. On the 15 validation clips it skipped 9% of the detector's frames (0 to 22% by clip: they are dense, a shot every 3 to 7 s; a session with a walk to the ball between shots has more to skip). 59 of the 60 shots were still found and none added: the one lost is the only shot found on 0v7_a, the clip where adults nearer the camera are measured instead of the child. No make/miss call changed, 4 release times moved by a frame, and elbow or upper-arm angles moved on 14 of 47 shots (90th percentile 2.7° and 1.5°, largest 11.9° and 12.1°; shot by shot in [form-validation.md](form-validation.md)). Its time was not measured separately; it can save at most the share of detector frames it skips. It is off by default.
+
+**Measured and not adopted:**
+
+- *Detector on every second frame throughout* (pose on every frame): half the detector calls, but the ball is then placed between detections by interpolation and the pose crop follows a box half as fresh: on 11 clips 2 of 44 shots were lost and 1 added, 5 make/miss calls were lost, the release moved on 28 of 42 shots (median 0.03 s, largest 0.19 s) and the elbow angle at release on all of them (median 11.8°, 90th percentile 47°).
+- *15 analyzed frames a second*: half of everything, and the release is then known to 0.07 s. On the 15 clips: 3 false shots where there were none, 2 shots lost and 5 added, 50 releases within 0.1 s instead of 55, elbow angle at release moved by a median of 13.7°.
+- *Skipping the pose model* on frames where nothing is being shot: the pose model is no longer on the critical path (the loop waits for the detector 10 to 15 s a clip), so this saves nothing in form mode, and the rep finder reads every frame's pose.
+- *Batching two or three frames into one detector call*: 37.5 to 41.7 ms a frame against 44 ms one at a time on the loaded machine, but the batched outputs differ from single calls (by about 1e-6), so results would no longer be reproducible against the one-at-a-time path.
+- *MediaPipe's GPU delegate* for the heavy model: 24.6 ms a frame against 100 to 146 ms on the CPU, both on the loaded machine, with landmarks 0.9 px from the CPU's at the median, 3.7 px at the 95th percentile and 70 px on single frames (120 frames of a 720p clip). It needs four-channel images and a GL context, which the server process avoids on purpose, and it puts the pose model on the same GPU as the detector: about 28 + 25 ms a frame, which is what the heavy model costs on a quiet CPU beside the detector anyway. Its effect on the match's measurements was not scored. Not adopted.
+- *Two heavy pose models side by side*: one inference does not use all the cores (two at once gave 61 ms a frame of throughput against 139 to 146 ms for one, on the loaded machine), but the pose model follows the person from frame to frame, so a clip can only be split in time, and the second half would start without the first half's shooter and tracking state. Not built.
+- *The full pose model instead of the heavy one* for the match: 28.5 ms a frame against 100 to 146 ms on the loaded machine, but its landmarks sit 5.3 px from the heavy model's at the median and 27 px at the 95th percentile on a 720p clip, and the templates were measured with the heavy model. Its effect on the match was not scored. Form mode already uses the lightest model (16.6 ms a frame in the same test).
+- *The hoop search* costs 42 detector calls only when the full frames show no steady hoop, which is when its zoomed tiles are needed; when they do show one it stops after six. Nothing to skip without changing which hoop is found.
+- *The review video* (2.2 s idle, decode, draw, hardware encode) is shared with game mode and was left alone.
+
+Game mode is unchanged: four saved game jobs (two moving-broadcast, one elevated, one courtside) gave byte-identical observations, shots, game summaries and diagnostics with the code before and after.
+
