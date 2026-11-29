@@ -41,7 +41,6 @@ HEADER = ["job_id", "release_s", "outcome", "shot_type", "distance_ft", "zone", 
 EVAL_DIR = ROOT / "eval"
 JOBS_DIR = ROOT / "data" / "jobs"
 LOCK = EVAL_DIR / "staging" / ".commit.lock"
-TRAILER = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 # NBA abbreviations as the eval CSVs write them.
 TEAMS = {"ATL", "BOS", "BKN", "CHA", "CHI", "CLE", "DAL", "DEN", "DET", "GSW", "HOU", "IND", "LAC", "LAL", "MEM",
          "MIA", "MIL", "MIN", "NOP", "NYK", "OKC", "ORL", "PHI", "PHX", "POR", "SAC", "SAS", "TOR", "UTA", "WAS"}
@@ -303,8 +302,6 @@ def commit(args) -> int:
     message = args.message.strip()
     if not message:
         raise SystemExit("give a commit message with -m")
-    if TRAILER not in message:
-        message = f"{message}\n\n{TRAILER}"
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     with LOCK.open("w") as lock:
         print(f"waiting for {LOCK} ...", flush=True)
