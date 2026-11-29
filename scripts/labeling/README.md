@@ -234,18 +234,20 @@ a current scorebug:
 | 401326994 | 3fT6aYz2N9w | MEM@GSW 2021-05-21 |
 | 401161100 | 7DT_8xZwDRU | LAC@LAL 2019-12-25 |
 
-The first three, run on 2026-11-29 (the other eight were queued or not yet started):
+The first four, run on 2026-11-29 (the other seven were queued or not yet downloaded):
 
 | game | attempts | with footage | rows | makes | misses | blocked | high / medium / low |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | DAL@ATL 2024-01-26 | 182 | 165 | 136 | 75 | 61 | 6 | 123 / 2 / 11 |
 | LAL@GSW 2024-12-25 | 180 | 174 | 106 | 45 | 61 | 5 | 76 / 13 / 17 |
 | MIN@DEN 2024-05-19 | 162 | 156 | 96 | 30 | 66 | 8 | 78 / 4 / 14 |
+| BKN@BOS 2022-04-17 | 167 | 166 | 116 | 58 | 58 | 6 | 56 / 51 / 9 |
 
-So 113 rows a game and 56% misses (188 of 338), against 54 rows and 10% misses for a highlight
+So 114 rows a game and 54% misses (246 of 454), against 54 rows and 10% misses for a highlight
 package and 36 rows and 14% for a playoff "EXTENDED" upload: one full game holds as many weak
-misses as about 11 highlight packages. Of the 524 attempts 29 had no footage, 9 a score mismatch,
-60 another attempt within 5 s, 82 no cut-free span and 6 a cut in the clip. A full game costs a
+misses as about 11 highlight packages. Of the 691 attempts 30 had no footage, 10 a score mismatch,
+87 another attempt within 5 s, 103 no cut-free span and 7 a cut in the clip. (BKN@BOS needed the
+full-width bug read, and nearly half its rows are `medium`.) A full game costs a
 2.5 GB download (4 minutes), two GPU-lock turns for its scorebug (a few minutes each) and 6
 minutes of cutting. The source is 30 fps, so every frame of a clip appears twice; the finished-clip
 cut check drops the repeats first (before that fix it threw away 52 of the first game's 138 clips
