@@ -266,34 +266,37 @@ fan re-uploads only, which stay out.
 
 ### Ballform on the batch (2026-11-29)
 
-`weak.py score` on the first 747 of the 1,501 clips to be analyzed (taken makes and misses in turn;
-code at 47bfaf5 plus this pipeline, shipped make/miss model; 95% intervals, matched within 0.75 s,
-2 s for game-clock rows). The rest were still running; rerun `weak.py score --runs
-eval/runs-weak/47bfaf5` for the full set.
+`weak.py score` on all 1,501 clips (code at 47bfaf5 plus this pipeline, shipped make/miss model;
+95% intervals; matched within 0.75 s, 2 s for game-clock rows; results in `eval/runs-weak/47bfaf5/`).
 
 | weak shots | n | found | found and called right | make/miss right when called |
 | --- | --- | --- | --- | --- |
-| all | 747 | 575 (77.0%, 73.8-79.9) | 516 (69.1%, 65.7-72.3) | 516 of 536 (96.3%, 94.3-97.6) |
-| unblocked | 703 | 556 (79.1%, 75.9-81.9) | 501 (71.3%) | 501 of 518 (96.7%) |
-| blocked | 44 | 19 (43.2%, 29.7-57.8) | 15 (34.1%) | 15 of 18 |
-| made | 373 | 300 (80.4%, 76.1-84.1) | 272 (72.9%) | 272 of 283 (96.1%), 11 makes called missed |
-| missed | 374 | 275 (73.5%, 68.8-77.7) | 244 (65.2%) | 244 of 253 (96.4%), 9 misses called made |
-| missed, unblocked | 330 | 256 (77.6%, 72.8-81.7) | 229 (69.4%) | 229 of 235 (97.4%), 6 misses called made |
-| `high` rows only | 505 | 395 (78.2%, 74.4-81.6) | 354 (70.1%) | 354 of 364 (97.3%) |
+| all | 1,501 | 1,176 (78.3%, 76.2-80.4) | 1,025 (68.3%, 65.9-70.6) | 1,025 of 1,066 (96.2%, 94.8-97.2) |
+| unblocked | 1,413 | 1,140 (80.7%, 78.5-82.7) | 998 (70.6%) | 998 of 1,036 (96.3%) |
+| blocked | 88 | 36 (40.9%, 31.2-51.4) | 27 (30.7%) | 27 of 30 |
+| made | 755 | 606 (80.3%, 77.3-82.9) | 537 (71.1%) | 537 of 558 (96.2%), 21 makes called missed |
+| missed | 746 | 570 (76.4%, 73.2-79.3) | 488 (65.4%) | 488 of 508 (96.1%), 20 misses called made |
+| missed, unblocked | 658 | 534 (81.2%, 78.0-84.0) | 461 (70.1%) | 461 of 478 (96.4%), 17 misses called made |
+| `high` rows only | 991 | 800 (80.7%, 78.2-83.1) | 697 (70.3%) | 697 of 722 (96.5%) |
+| `medium` rows | 272 | 218 (80.1%) | 200 (73.5%) | 200 of 204 |
+| `low` rows | 238 | 158 (66.4%) | 128 (53.8%) | 128 of 140 |
 
-Shot type is right on 477 of 553 (86.3%), shot against rim finish on 519 (93.9%). Dunks are found
-least (13 of 25). Ballform predicted 160 other shots in these clips (0.21 a clip); some are tips
-and putbacks the play-by-play does not list, so that is not a false-shot count. The `low` rows
-score lower (77 of 117 found) partly because their release time is loose. Blocked shots are the
-gap, as on the dev set: under half are found.
+By weak type, found: jump shots 758 of 932 (81.3%), floaters 94 of 109, layups 255 of 359 (71.0%),
+dunks 37 of 57 (64.9%), tips 0 of 4. Shot type is right on 978 of 1,144 (85.5%; floaters 45 of
+94), shot against rim finish on 1,067 (93.3%). Ballform predicted 313 other shots in these clips
+(0.21 a clip); some are tips and putbacks the play-by-play does not list, so that is not a
+false-shot count. The `low` rows score lower partly because their release time is loose. Blocked
+shots are the gap, as on the dev set (41% found), then finishes at the rim.
 
-The make/miss model was retrained twice with these shots as extra games
-(`train_outcome_model.py --weak`) and not replaced. With 498 weak shots that carry its
-measurements (267 makes, 231 misses) the candidate, replayed on the saved runs, gave on the four
-blind holdouts (summaries only) 209 found-and-called-right of 285 with 4 wrong calls and 2 misses
-called made, against the shipped model's 212, 4 and 3; on dev 380 of 477 against 402 (the shipped
-model's thresholds call more shots there). Not at least as good everywhere, so
-`app/outcome_model.json` is unchanged.
+The make/miss model was retrained three times with these shots as extra games
+(`train_outcome_model.py --weak`, at 230, 498 and all 1,017 weak shots that carry its measurements,
+the last with 536 makes and 481 misses) and not replaced. Replayed on the saved runs, the last
+candidate gave on the four blind holdouts (summaries only) 210 found-and-called-right of 285 with
+5 wrong calls and 3 misses called made, against the shipped model's 212, 4 and 3 (better by one
+on the first holdout, level on the third, worse on the second and fourth); on dev 379 of 477
+against 402. Leave-one-game-out on the weak shots themselves the model is right on 912 of 935
+calls against the rules' 896 of 928. Not at least as good everywhere, so `app/outcome_model.json`
+is unchanged.
 
 ### checked by eye (2026-11-28)
 
