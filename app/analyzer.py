@@ -45,6 +45,7 @@ from app.camera_tilt import camera_tilt
 from app.ball_select import (CandidateCourtVision, StaticBallFilter, candidates_from as ball_candidates_from,
                              enabled as static_ball_filter_enabled, select as select_ball)
 from app.pose import EXPORT_SHAPES, CoreMLPose, TorchPose, export_path
+from app.speed import MEASURED_PROFILES, Pace, Speed, resolve as resolve_speed
 from app.form_match import match as match_players
 from app.form_loop import DetectionMemo, DetectorPool, IdleSchedule, form_frames
 from app.form_signature import shot_signatures
@@ -733,8 +734,13 @@ def _draw(frame: np.ndarray, landmarks: dict[int, tuple[float, float, float]], b
 
 
 def _sampled_frames(capture, stride: int, detector=None, executor=None,
-                    prefetch_waits: dict[int, float] | None = None):
-    """Yield source frames in order while detecting the next frame in the background."""
+                    prefetch_waits: dict[int, float] | None = None, keep: Callable[[int], bool] | None = None):
+    """Yield source frames in order while detecting the next frame in the background.
+
+    ``keep`` chooses the frames instead of ``stride`` (speed.Pace.keep, given the frame number
+    and image). It is asked about a frame once the frame before the last one yielded has been
+    processed.
+    """
     source_frame = -1
 
     def read_next():
@@ -744,7 +750,7 @@ def _sampled_frames(capture, stride: int, detector=None, executor=None,
             if not ok:
                 return None
             source_frame += 1
-            if source_frame % stride == 0:
+            if keep(source_frame, frame) if keep else source_frame % stride == 0:
                 return source_frame, frame
 
     def detect_timed(frame):
@@ -1074,13 +1080,15 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                   court: list[list[float]] | None = None, rim_frame: int | None = None,
                   rim_time_s: float | None = None, pose_model: str = "yolo26s-pose",
                   court_landmarks: dict | None = None, auto_court: bool = False,
-                  court_standard: str = "nba") -> dict:
+                  court_standard: str = "nba", speed: str | None = None) -> dict:
     if mode not in {"form", "form_match", "one_on_one"} or handedness not in {"left", "right"}:
         raise ValueError("Invalid analysis mode or shooting hand")
     if court_standard not in STANDARDS:
         raise ValueError(f"Court standard must be one of: {', '.join(STANDARDS)}.")
     report = progress or (lambda _value, _message: None)
     profile = camera_profile(camera)
+    # Game analysis only: form modes always run in full.
+    speed = resolve_speed(speed, profile) if mode == "one_on_one" else Speed()
     court, court_ignored = _applied_court(validate_court(court), mode, profile)
     game_mode = mode == "one_on_one"
     stage_times = {}
@@ -1155,8 +1163,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             pipeline_depth = 1
     static_ball_filter = static_ball_filter_enabled(profile) and game_mode
     court_vision = CandidateCourtVision(game_pose_model, ball_model, device, profile, court,
-                                        static_filter=StaticBallFilter() if static_ball_filter else None
-                                        ) if game_mode else None
+                                        static_filter=StaticBallFilter() if static_ball_filter else None,
+                                        speed=speed) if game_mode else None
     capture = cv2.VideoCapture(str(input_path))
     if not capture.isOpened():
         raise ValueError("OpenCV could not decode this video. Try exporting it as H.264 MP4.")
@@ -1171,8 +1179,10 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         # Fit before the long frame loop so an unusable marking fails fast.
         court_landmarks, calibration = fit_calibration(court_landmarks, width, height)
     # Preserve more release/contest detail than the original 15 FPS pipeline.
-    stride = max(1, int(np.ceil(fps / 30.0)))
+    stride = speed.stride(fps)
     analyzed_fps = fps / stride
+    # Which frames are analyzed: every stride-th, or fewer while the ball is not in play.
+    pace = Pace(speed, fps)
     # Without landmarks from the page, calibrate from frames across the clip, fitted in other
     # processes while the frame loop runs (court_detect.ClipCalibration).
     clip_calibration = (ClipCalibration(input_path, total, fps, width, height, court_standard, stride)
@@ -1265,7 +1275,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                 form_schedule, prefetch_waits, ahead=len(form_detectors))
             resources.callback(frame_source.close)   # stops the decoder before the capture is released
         else:
-            frame_source = _sampled_frames(capture, stride, prefetch_detector, prefetch_executor, prefetch_waits)
+            frame_source = _sampled_frames(capture, stride, prefetch_detector, prefetch_executor, prefetch_waits,
+                                           keep=pace.keep if pace.active else None)
         for frame_no, frame, prefetched_objects, prefetch_seconds in frame_source:
             if prefetched_objects is not None:
                 prefetched_frames += 1
@@ -1301,6 +1312,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                     rims=hoops)
                 ball_candidates[frame_no] = court_vision.ball_candidates
                 raw_people_counts.append(court_vision.raw_people)
+                pace.observe(frame_no, ball, [box for _, box in court_vision.rims] + hoops,
+                             court_vision.events, width / height)
                 lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB) if players else None
                 for pose in players:
                     pose.appearance = jersey_descriptor(frame, pose)
@@ -1348,7 +1361,10 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                 balls.append(ball)
                 prior_ball = previous_ball
                 previous_ball = ball
-            flows[frame_no] = _net_flow(previous_gray, gray, frame_rim)
+            # Below 30 fps, against the skipped frame one 30 fps step back (speed.Pace).
+            one_step_back = pace.before.pop(frame_no, None)
+            flows[frame_no] = _net_flow(previous_gray if one_step_back is None
+                                        else cv2.cvtColor(one_step_back, cv2.COLOR_BGR2GRAY), gray, frame_rim)
             previous_gray = gray
             processed += 1
             if processed % 5 == 0:
@@ -1388,8 +1404,12 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
 
     report(.92, "Rendering review video")
     stage_started = time.perf_counter()
+    # At an adaptive rate the review shows the frames of the idle rate, which are evenly spaced.
+    review_frames = ([f for f in player_frames if f["frame"] % pace.idle_stride == 0] if pace.adaptive
+                     else player_frames)
     review_encoder = _render_review_video(
-        input_path, output_dir / "annotated.mp4", stride, shots, player_frames, analyzed_fps, fps, scoring_rim,
+        input_path, output_dir / "annotated.mp4", pace.idle_stride, shots, review_frames,
+        fps / pace.idle_stride, fps, scoring_rim,
         handedness, label_players=game_mode, court_map=court_map,
         court_polygon=np.rint(np.asarray(court) * (width, height)).astype(np.int32) if court else None)
     stage_times["review_video"] = time.perf_counter() - stage_started
@@ -1426,6 +1446,12 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                   "analyzed_fps": round(analyzed_fps, 2)},
         "camera_view": view, "camera_view_confidence": round(view_confidence, 2),
         "mode": mode, "handedness": handedness, "game_summary": game_summary,
+        # The speed setting and every lever it ran with (app/speed.py).
+        "analysis_speed": {**speed.to_dict(), "idle_stride": pace.idle_stride, "stride": stride,
+                           "frames_analyzed": processed,
+                           # False on a fixed camera asked for a faster setting: it ran in full.
+                           "setting_applied": speed.name == "accurate" or profile in MEASURED_PROFILES,
+                           "frames_added_while_ball_in_play": pace.extra_frames} if game_mode else None,
         "camera_profile": profile, "court_polygon": court, "court_polygon_ignored": court_ignored,
         "court_calibration": _court_summary(court_map, court_landmarks, fps) if court_map else None,
         "court_auto_calibration": court_auto,
@@ -1501,6 +1527,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                         "rim_tracking_lost": rim_tracking_lost,
                         "pose_predict_calls": court_vision.pose_predict_calls if court_vision else None,
                         "pose_images": court_vision.pose_images if court_vision else None,
+                        "auto_side_pose_images": court_vision.auto_side_pose_images if court_vision else None,
                         "ball_crop_overlap_frames": court_vision.ball_crop_overlap_frames if court_vision else None,
                         "parallel_pose_frames": court_vision.parallel_pose_frames if court_vision else None,
                         "prefetched_full_ball_frames": prefetched_frames},
@@ -1587,7 +1614,7 @@ def analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, f
                   court: list[list[float]] | None = None, rim_frame: int | None = None,
                   rim_time_s: float | None = None, pose_model: str = "yolo26s-pose",
                   court_landmarks: dict | None = None, auto_court: bool = False,
-                  court_standard: str = "nba") -> dict:
+                  court_standard: str = "nba", speed: str | None = None) -> dict:
     """Run analysis and append elapsed time plus sampled peak process memory."""
     process = psutil.Process()
     peak_rss = [process.memory_info().rss]
@@ -1606,7 +1633,7 @@ def analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, f
     try:
         result = _analyze_video(input_path, output_dir, rim, progress, mode, handedness, camera,
                                 court, rim_frame, rim_time_s, pose_model, court_landmarks,
-                                auto_court, court_standard)
+                                auto_court, court_standard, speed)
     finally:
         stop.set()
         sampler.join()

@@ -349,7 +349,9 @@ def rerun(job_id: str, jobs_dir: Path, runs_dir: Path, court_landmarks: Path | N
                          handedness=settings.get("handedness", "right"), camera=settings.get("camera", "courtside"),
                          court=settings.get("court"), rim_frame=settings.get("rim_frame"),
                          rim_time_s=settings.get("rim_time_s"), pose_model=settings.get("pose_model", "yolo26s-pose"),
-                         court_landmarks=_court_landmarks(job_id, settings, court_landmarks))
+                         court_landmarks=_court_landmarks(job_id, settings, court_landmarks),
+                         # BALLFORM_SPEED scores a speed setting on every clip; else the job's own.
+                         speed=os.environ.get("BALLFORM_SPEED") or settings.get("speed"))
 
 
 def _rerun_in_turn(job_id: str, jobs_dir: Path, runs_dir: Path, court_landmarks: Path | None,

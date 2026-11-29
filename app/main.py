@@ -26,6 +26,7 @@ from app import cleanup, court_map, worker
 from app.client_report import build_client_report
 from app.court import STANDARDS, parse_landmarks
 from app.court_detect import propose as propose_court
+from app.speed import resolve as resolve_speed
 from app.vision import CAMERA_ERROR, CAMERAS, validate_court
 # The analyzer and its models run in a process of their own (app/worker.py), so this one does
 # not import PyTorch and its request threads never wait on a model.
@@ -140,13 +141,14 @@ def _run(job_id: str, input_path: Path, rim: tuple[float, float, float, float] |
          mode: str = "form", handedness: str = "right", camera: str = "courtside", court=None,
          rim_frame: int | None = None, rim_time_s: float | None = None,
          pose_model: str = "yolo26s-pose", court_landmarks: dict | None = None,
-         auto_court: bool = False, court_standard: str = "nba") -> None:
+         auto_court: bool = False, court_standard: str = "nba", speed: str | None = None) -> None:
     try:
         # Kept so scripts/evaluate.py can rerun a labeled clip with the same options.
         settings_path = input_path.parent / "settings.json"
         settings = {"rim": rim, "mode": mode, "handedness": handedness, "camera": camera, "court": court,
                     "rim_frame": rim_frame, "rim_time_s": rim_time_s, "pose_model": pose_model,
-                    "court_landmarks": court_landmarks, "court_auto": auto_court, "court_standard": court_standard}
+                    "court_landmarks": court_landmarks, "court_auto": auto_court, "court_standard": court_standard,
+                    "speed": speed}
         settings_path.write_text(json.dumps(settings))
         _update(job_id, status="waiting", message="Waiting for the local analyzer")
         with ANALYSIS_LOCK:
@@ -164,7 +166,7 @@ def _run(job_id: str, input_path: Path, rim: tuple[float, float, float, float] |
                                    mode=mode, handedness=handedness, camera=camera, court=court,
                                    rim_frame=rim_frame, rim_time_s=rim_time_s, pose_model=pose_model,
                                    court_landmarks=court_landmarks, auto_court=auto_court,
-                                   court_standard=court_standard)
+                                   court_standard=court_standard, speed=speed)
         found = (result.get("court_auto_calibration") or {}).get("court_landmarks")
         if found:
             # Stored like landmarks sent from the page (source "auto, whole clip"), so a rerun reuses them.
@@ -206,7 +208,7 @@ def index() -> FileResponse:
 
 
 OPTIONS = ("rim", "mode", "handedness", "camera", "court", "rim_frame", "rim_time_s", "pose_model",
-           "court_landmarks", "court_auto", "court_standard")
+           "court_landmarks", "court_auto", "court_standard", "speed")
 MAX_OPTION_BYTES = 1024 * 1024
 NO_VIDEO = [{"type": "missing", "loc": ["body", "video"], "msg": "Field required", "input": None}]
 
@@ -338,7 +340,7 @@ def _queue_upload(upload: _Upload, rim: str | None = None, mode: str = "form", h
                   camera: str = "courtside", court: str | None = None, rim_frame: str | None = None,
                   rim_time_s: str | None = None, pose_model: str = "yolo26s-pose",
                   court_landmarks: str | None = None, court_auto: str | None = None,
-                  court_standard: str = "nba") -> dict:
+                  court_standard: str = "nba", speed: str | None = None) -> dict:
     if mode not in {"form", "form_match", "one_on_one"}:
         raise HTTPException(422, "Mode must be form, form_match or one_on_one.")
     if handedness not in {"right", "left"}:
@@ -347,6 +349,11 @@ def _queue_upload(upload: _Upload, rim: str | None = None, mode: str = "form", h
         raise HTTPException(422, CAMERA_ERROR)
     if pose_model not in {"yolo26m-pose", "yolo26s-pose"}:
         raise HTTPException(422, "Pose model must be yolo26m-pose or yolo26s-pose.")
+    # The analysis speed of a game job (app/speed.py): the field, else BALLFORM_SPEED, else accurate.
+    try:
+        speed = resolve_speed(speed or None).name if mode == "one_on_one" else None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
     try:
         court_polygon = validate_court(json.loads(court)) if court else None
     except (ValueError, TypeError):
@@ -416,12 +423,13 @@ def _queue_upload(upload: _Upload, rim: str | None = None, mode: str = "form", h
     if anchor_frame is None and anchor_time is None:
         _submit(job_id, input_path, rim_box, mode, handedness, camera, court_polygon,
                 pose_model=pose_model, court_landmarks=landmarks, auto_court=auto_court,
-                court_standard=court_standard)
+                court_standard=court_standard, speed=speed)
     else:
         _submit(job_id, input_path, rim_box, mode, handedness, camera, court_polygon,
                 rim_frame=anchor_frame, rim_time_s=anchor_time, pose_model=pose_model,
-                court_landmarks=landmarks, auto_court=auto_court, court_standard=court_standard)
-    return {"job_id": job_id, "pose_model_requested": pose_model if mode == "one_on_one" else None}
+                court_landmarks=landmarks, auto_court=auto_court, court_standard=court_standard, speed=speed)
+    return {"job_id": job_id, "pose_model_requested": pose_model if mode == "one_on_one" else None,
+            "speed": speed}
 
 
 @app.post("/api/court/detect")

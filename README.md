@@ -60,6 +60,18 @@ YOLO_AUTOINSTALL=False uv run --with onnx --with onnxslim --with onnxconverter-c
 
 A plain `uv sync` removes the detector package again. Use `uv sync --inexact`, or rerun the install.
 
+### analysis speed
+
+Game analysis has three speed settings, chosen per clip on the page (Analysis speed), with the `speed` form field of `POST /api/jobs`, or for every job with `BALLFORM_SPEED`:
+
+| setting | what it does |
+|---|---|
+| `accurate` (default) | every frame at 30 fps, every view |
+| `balanced` | 30 fps while a shot is going up or reaching a rim, 15 fps the rest of the time |
+| `fast` | the same with 7.5 fps the rest of the time |
+
+The faster two find a few fewer shots, and apply to moving-camera footage only (a fixed camera runs in full under any setting). What each costs, and what every other speed lever was measured to cost, is in [docs/performance.md](docs/performance.md#speed-settings). The setting a job ran with is saved in its `settings.json` and reported as `analysis_speed` in the result.
+
 ### upload from an iPhone
 
 Install Tailscale on the Mac and the iPhone, sign into the same account, then:
