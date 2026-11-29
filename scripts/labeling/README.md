@@ -234,11 +234,23 @@ a current scorebug:
 | 401326994 | 3fT6aYz2N9w | MEM@GSW 2021-05-21 |
 | 401161100 | 7DT_8xZwDRU | LAC@LAL 2019-12-25 |
 
-None has been run yet (the scorebug stage waited on the shared GPU lock all evening), so their
-yield, their make/miss balance and whether the 30 fps source and older bugs time as well as the
-highlight uploads are all unmeasured. A full game has about 180 attempts and 95 misses; the
-isolation filter will drop the putback sequences. Searches for third-party full games, condensed
-games and "all possessions" cuts found fan re-uploads only, which stay out.
+The first three, run on 2026-11-29 (the other eight were queued or not yet started):
+
+| game | attempts | with footage | rows | makes | misses | blocked | high / medium / low |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| DAL@ATL 2024-01-26 | 182 | 165 | 136 | 75 | 61 | 6 | 123 / 2 / 11 |
+| LAL@GSW 2024-12-25 | 180 | 174 | 106 | 45 | 61 | 5 | 76 / 13 / 17 |
+| MIN@DEN 2024-05-19 | 162 | 156 | 96 | 30 | 66 | 8 | 78 / 4 / 14 |
+
+So 113 rows a game and 56% misses (188 of 338), against 54 rows and 10% misses for a highlight
+package and 36 rows and 14% for a playoff "EXTENDED" upload: one full game holds as many weak
+misses as about 11 highlight packages. Of the 524 attempts 29 had no footage, 9 a score mismatch,
+60 another attempt within 5 s, 82 no cut-free span and 6 a cut in the clip. A full game costs a
+2.5 GB download (4 minutes), two GPU-lock turns for its scorebug (a few minutes each) and 6
+minutes of cutting. The source is 30 fps, so every frame of a clip appears twice; the finished-clip
+cut check drops the repeats first (before that fix it threw away 52 of the first game's 138 clips
+as cuts). Searches for third-party full games, condensed games and "all possessions" cuts found
+fan re-uploads only, which stay out.
 
 ### checked by eye (2026-11-28)
 
@@ -268,6 +280,16 @@ release or the outcome). Per level:
   release). All 12 weak misses the checkers judged were called missed. So a 7 s clip ends before the
   bug confirms a make: anything that reads make/miss off the clip's own scorebug will call makes
   missed.
+
+The same check on 33 rows of the first full game (DAL@ATL 2024-01-26; 20 `high`, both `medium`, 11
+`low`; checkers told that the bug's score lags): release within 0.75 s on 17 of 18 placed `high`
+rows (94%, median difference 0.20 s), 1 of 2 `medium` and 6 of 8 `low`. The checkers disagreed on 4
+of 25 outcomes (three weak makes called missed, one weak miss called made); the bug's score over
+the next 9 s agrees with the weak row in all four. One `low` row's clip does not hold its shot at
+all (the basket was already on the bug when the clip starts: game-clock timing several seconds
+late). Both samples together, 94 rows: release within 0.75 s on 34 of 37 placed `high` rows (92%),
+12 of 13 `medium`, 19 of 24 `low`; no make/miss error confirmed; 2 of 34 `low` clips without their
+shot.
 
 ### the shared GPU lock and YouTube (2026-11-28)
 
