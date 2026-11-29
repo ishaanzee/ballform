@@ -234,20 +234,30 @@ a current scorebug:
 | 401326994 | 3fT6aYz2N9w | MEM@GSW 2021-05-21 |
 | 401161100 | 7DT_8xZwDRU | LAC@LAL 2019-12-25 |
 
-The first four, run on 2026-11-29 (the other seven were queued or not yet downloaded):
+All eleven, run on 2026-11-29:
 
 | game | attempts | with footage | rows | makes | misses | blocked | high / medium / low |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | DAL@ATL 2024-01-26 | 182 | 165 | 136 | 75 | 61 | 6 | 123 / 2 / 11 |
 | LAL@GSW 2024-12-25 | 180 | 174 | 106 | 45 | 61 | 5 | 76 / 13 / 17 |
 | MIN@DEN 2024-05-19 | 162 | 156 | 96 | 30 | 66 | 8 | 78 / 4 / 14 |
+| MIL@MIA 2023-04-24 | 184 | 184 | 107 | 49 | 58 | 4 | 87 / 6 / 14 |
 | BKN@BOS 2022-04-17 | 167 | 166 | 116 | 58 | 58 | 6 | 56 / 51 / 9 |
+| GSW@LAL 2022-03-05 | 181 | 181 | 139 | 68 | 71 | 8 | 63 / 62 / 14 |
+| BKN@ORL 2022-03-15 | 183 | 164 | 123 | 59 | 64 | 7 | 84 / 25 / 14 |
+| GSW@NYK 2021-12-14 | 160 | 159 | 124 | 45 | 79 | 7 | 53 / 36 / 35 |
+| GSW@LAL 2021-05-19 | 174 | 174 | 139 | 60 | 79 | 11 | 109 / 10 / 20 |
+| MEM@GSW 2021-05-21 | 192 | 192 | 128 | 59 | 69 | 7 | 97 / 12 / 19 |
+| LAC@LAL 2019-12-25 | 181 | 181 | 105 | 46 | 59 | 8 | 79 / 10 / 16 |
 
-So 114 rows a game and 54% misses (246 of 454), against 54 rows and 10% misses for a highlight
+So 120 rows a game and 55% misses (725 of 1,319), against 54 rows and 10% misses for a highlight
 package and 36 rows and 14% for a playoff "EXTENDED" upload: one full game holds as many weak
-misses as about 11 highlight packages. Of the 691 attempts 30 had no footage, 10 a score mismatch,
-87 another attempt within 5 s, 103 no cut-free span and 7 a cut in the clip. (BKN@BOS needed the
-full-width bug read, and nearly half its rows are `medium`.) A full game costs a
+misses as about 12 highlight packages. Of the 1,946 attempts 50 had no footage, 59 a score
+mismatch, 247 another attempt within 5 s, 253 no cut-free span and 18 a cut in the clip; 1,319
+were kept (68%). Two games (BKN@BOS, GSW@LAL 2022) needed the full-width bug read, and they and
+GSW@NYK have many `medium` rows. With the four highlight uploads the whole batch is 1,501 weak
+shots from 15 games: 755 makes, 746 misses, 88 of them blocked; 991 `high`, 272 `medium`, 238
+`low`. A full game costs a
 2.5 GB download (4 minutes), two GPU-lock turns for its scorebug (a few minutes each) and 6
 minutes of cutting. The source is 30 fps, so every frame of a clip appears twice; the finished-clip
 cut check drops the repeats first (before that fix it threw away 52 of the first game's 138 clips
