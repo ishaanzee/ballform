@@ -91,47 +91,53 @@ Removing every frame outside the windows from the same saved measurements, marki
 
 **Long continuous footage: full analysis against windowed.** Three-minute test videos cut from real continuous sources without re-encoding (`eval/staging/speed/windowed/videos/`), all run with the MLX detector and Core ML pose, automatic rim, no court calibration. A shot matches when the two runs release within 0.75 s; the shooter is the same when the two runs' shooter boxes at the release overlap by half.
 
-| | NBA broadcast, moving camera (`broadcast_okc_180s`) | high-school game from the stands, fixed camera (`fixed_stands_180s`) |
-|---|---|---|
-| source | 180 s of one continuous broadcast feed (live play, free throws, close-ups; 42 camera cuts) | 180 s of one continuous wide shot from the top of the stands |
-| scan marks | 61 ball at rim, 6 ball in basket, of 1,801 scanned frames | 14 ball at rim, 1 ball rising, of 1,801 |
-| windows | 12, 85.7 s | 8, 51.0 s |
-| frames given the full frame loop | 2,571 of 5,402 (47.6%) | 1,529 of 5,401 (28.3%) |
-| shots, full analysis | 9 | 2 |
-| shots, windowed | 9 | 1 |
-| in both, same release time | 9 (all to the frame) | 1 |
-| same make/miss call | 9 of 9 (7 made, 2 missed) | 1 of 1 (unknown in both) |
-| same shot type | 9 of 9 | 1 of 1 |
-| same shooter | 8 of 8 (neither run named one for the ninth) | neither run named one |
-| only in the full analysis | none | 1, outside every window (below) |
-| only in the windowed analysis | none | none |
+| | NBA broadcast, moving camera (`broadcast_okc_180s`) | high-school game from the top of the stands, fixed (`fixed_stands_180s`) | gym camera above one basket, fixed (`fixed_gym_180s`) |
+|---|---|---|---|
+| source, 180 s each | one continuous broadcast feed: live play, free throws, close-ups, 42 camera cuts | one continuous wide shot of the whole court | one continuous wide shot, the near hoop large, the far hoop small |
+| scan marks, of 1,800 scanned frames | 61 ball at rim, 6 ball in basket | 14 ball at rim, 1 ball rising | 79 ball at rim, 43 ball rising |
+| windows | 12, 85.7 s | 8, 51.0 s | 8, 89.5 s |
+| frames given the full frame loop | 2,571 of 5,402 (47.6%) | 1,529 of 5,401 (28.3%) | 2,682 of 5,396 (49.7%) |
+| shots, full analysis | 9 | 2 | 15 |
+| shots, windowed | 9 | 1 | 16 |
+| in both | 9, released on the same frame | 1, same frame | 14, within 0.04 s |
+| same make/miss call | 9 of 9 | 1 of 1 (unknown in both) | 12 of 14 |
+| same shot type | 9 of 9 | 1 of 1 | 14 of 14 |
+| same shooter, where both name one | 8 of 8 | neither names one | 10 of 10 |
+| only in the full analysis | none | 1, outside every window | 1, outside every window |
+| only in the windowed analysis | none | none | 2, both inside windows |
 
-The one shot the stands video loses is a "jump shot, outcome unknown" at 157.0 s. In its frames a player holds the ball in the corner and passes it on, and the ball the tracker follows then jumps to a detection at the top of the stands; it looks like a false shot, though nobody has labeled this video. Whatever it is, the scan could not have found it: from the top of the stands the full frame saw the ball on 4 of the 45 scanned frames around it, with no hoop boxed on those frames, while the frame loop's side crops and native crops saw it on nearly every one. Simulated from the full run's saved detections, adding the side crops to the scan still does not mark it (the ball neither rises nor reaches a hoop) and raises the frames inside windows from 28% to 62%, so the scan stays on the full frame. The same simulation with the full frame alone reproduced the real scan exactly (15 marks, the same 8 windows).
+So 24 of the 26 shots the full analysis found are in the windowed result (92%), all 9 on the broadcast and 15 of 17 on the two fixed cameras, which is below the 99% the scan reaches on the dev clips. What the differences are:
 
-**Speed.** Every model call ran under the machine-wide GPU lock, one lock turn at a time. The machine was shared throughout (load average near 30), so per-frame costs are well above the usual 100-120 ms and moved between turns; read the ratios with the per-frame costs beside them.
+- **Stands, 157.0 s, full only**: a "jump shot, outcome unknown". In its frames a player holds the ball in the corner and passes it on, and the tracked ball then jumps to a detection at the top of the stands; it looks like a false shot, though nobody has labeled this video. The scan could not have found it either way: from the top of the stands the full frame saw the ball on 4 of the 45 scanned frames around it, with no hoop boxed on those frames, while the frame loop's side crops and native crops saw it on nearly every one.
+- **Gym, 32.2 s, full only**: a jump shot at the far hoop, released one second after a window ended. The far hoop is never boxed, so only a rising ball can mark it, and the full frame saw the far ball on only a few scanned frames, rising about 2.6 of its diameters between them. (The full analysis calls it made, apparently from a still "ball" its crops read in the near hoop's empty net.)
+- **Gym, windowed only**: a second attempt 0.3 s after a matched layup at 164.6 s, and a jump shot at 176.7 s. Both are inside windows, so they come from tracking starting over at the window, not from the scan. The same goes for the two make/miss calls that differ: one unknown became made, one made became unknown.
 
-| | broadcast | stands |
-|---|---|---|
-| full analysis, wall time | 1,312 s (7.3x real time) | 811 s (4.5x) |
-| its frame loop per frame | 213 ms | 143 ms |
-| windowed analysis, wall time | 572 s (3.2x real time) | 354 s (2.0x) |
-| of which the scan | 87 s (48 ms per scanned frame) | 53 s (29 ms) |
-| its frame loop per analyzed frame | 162 ms | 130 ms in the first turn |
-| review video | 144 s full, 59 s windowed | 32 s full, 26 s windowed |
-| measured speedup | 2.3x | 2.3x |
-| speedup at one per-frame cost | 1.8x | about 2.9x |
-| share of frames in the frame loop | 47.6% | 28.3% |
+Adding the side crops to the scan was simulated on the stands video from the full run's saved detections: it still does not mark the 157.0 s shot (the ball neither rises nor reaches a hoop) and raises the frames inside windows from 28% to 62%, so the scan stays on the full frame. The same simulation with the full frame alone reproduced the real scan exactly (15 marks, the same 8 windows).
 
-How these were taken, since the lock allows turns of under ten minutes. The broadcast windowed run was one turn. The broadcast full run took three turns, giving the lock up between frames and taking it again; time waiting for the lock is left out. The stands runs were split with the frame ranges handed to the analyzer in place of the scan's windows: the windowed arm as the scan plus the first seven windows in one turn and the eighth window in another, the full arm as three ranges of 65-70 s overlapping by 10 s, with each shot taken from the range whose middle holds it and the summed time scaled by 5,401 / 6,001 for the frames analyzed twice. "At one per-frame cost" removes what the sharing and the splitting added: for the broadcast it prices the full run's frame loop at the windowed run's 162 ms a frame; for the stands it drops the second windowed turn's repeat of the decoder skip through the first 4,980 frames (its 190 frames took 92 s) and prices those frames at the first turn's 130 ms.
+**Speed.** Every model call ran under the machine-wide GPU lock, one lock turn at a time. The machine was shared throughout (load average near 30 for the first two videos, lighter for the gym), so per-frame costs moved between turns; read the ratios with the per-frame costs beside them.
 
-The gain is the share of frames skipped, less the scan (about 0.3x real time on a quiet machine, a tenth of the full analysis) and the decoder's walk over skipped frames. Continuous NBA play puts a shot every 20 s and nearly half the frames in windows, so it gains less than two times. The fixed camera's footage gained more. Neither test video has a timeout, a half-time or a warm-up in it; those are skipped whole, so a full recording should gain more than these slices, which has not been measured.
+| | broadcast | stands | gym |
+|---|---|---|---|
+| full analysis, wall time | 1,312 s (7.3x real time) | 811 s (4.5x) | 584 s (3.2x) |
+| its frame loop per frame | 213 ms | 143 ms | 102 ms |
+| windowed analysis, wall time | 572 s (3.2x real time) | 354 s (2.0x) | 319 s (1.8x) |
+| of which the scan | 87 s (48 ms per scanned frame) | 53 s (29 ms) | 52 s (29 ms) |
+| its frame loop per analyzed frame | 162 ms | 130 ms in the first turn | 96 and 90 ms |
+| review video | 144 s full, 59 s windowed | 32 s full, 26 s windowed | 30 s full, 14 s windowed |
+| measured speedup | 2.3x | 2.3x | 1.8x |
+| speedup at one per-frame cost | 1.8x | about 2.9x | about 1.9x |
+| share of frames in the frame loop | 47.6% | 28.3% | 49.7% |
+
+How these were taken, since the lock allows turns of under ten minutes. The broadcast windowed run was one turn. The broadcast full run took three turns, giving the lock up between frames and taking it again; time waiting for the lock is left out. The stands and gym runs were split with frame ranges handed to the analyzer in place of the scan's windows: the windowed arm as the scan plus the first windows in one turn and the rest in a second, the full arm as three ranges of 65-70 s overlapping by 10 s, with each shot taken from the range whose middle holds it and the summed time scaled by the frames in the video over the frames analyzed (5,401 / 6,001 on the stands). The full arm of those two videos therefore also starts its tracking over twice, at 55 s and 110 s. "At one per-frame cost" removes what the sharing and the splitting added: for the broadcast it prices the full run's frame loop at the windowed run's 162 ms a frame; for the two fixed videos it drops the second windowed turn's repeat of the decoder's walk to its first window (on the stands that turn's 190 frames took 92 s after 4,980 skipped ones) and, on the stands, prices those frames at the first turn's 130 ms.
+
+The gain is the share of frames skipped, less the scan (0.3x real time, a tenth of the full analysis on a quiet machine) and the decoder's walk over skipped frames. Continuous play is dense: the broadcast has a shot every 20 s and the gym one every 12 s, so about half their frames are inside windows and they run under twice as fast. The stands video, with a third of its frames in windows, gained more. None of the three has a timeout, a half-time or a warm-up in it; those are skipped whole, so a full recording should gain more than these slices, which has not been measured. The "several times faster" hoped for needs footage sparser than any of these three minutes.
 
 **Limits and what is not proven.**
 
-- Fixed cameras far from the court are the scan's weak side. It reads only the full frame, where a far ball is a few pixels: two of the 38 fixed-camera dev shots found today are outside every window, and on the stands video the scan marked 15 frames in three minutes. A shot there is found when the ball is seen at a boxed hoop or rising; a shot whose ball the full frame barely sees is missed, and the report cannot say that it was. Running the side crops, or a native crop at each steady hoop, in the scan is the remedy to try next; in simulation the side crops found one of the two dev misses (both with a 0.5 s follow gap), and on the stands video they doubled the frames in windows.
-- Only two long videos were compared end to end, three minutes each, with 9 and 2 shots; a third (a gym camera above one basket) was scanned but not compared. A slice of a real broadcast and a slice of a real game; no concatenated clips, no labels, no practice session, nothing longer than three minutes, and no 720p or 60 fps footage end to end. A 30-60 minute video has not been run: its memory use, its review video and its scoring time across a hundred windows are untested.
-- Thresholds were chosen on the dev sets and on the two test videos' scans: the ball-in-basket floor of 0.4 (one dev shot needs it below 0.5), the ball-to-rim size range, the still-ball rule (seen acting on one video) and the paddings. None has been checked on a holdout.
-- The dev replay does not restart the frame loop's trackers at a window; the two long videos do, and agree, but that is 10 matched shots.
+- Fixed cameras are the scan's weak side. It reads only the full frame, where a far ball is a few pixels: two of the 38 fixed-camera dev shots found today are outside every window, and each fixed test video lost one of the full analysis's shots that way. A shot there is found when the ball is seen at a boxed hoop or rising; one whose ball the full frame barely sees, or at a far hoop that is never boxed, is missed, and the report cannot say that it was. Running a native crop at each hoop in the scan (also a hoop the tile search finds) is the remedy to try next; side crops alone found one of the two dev misses in simulation (both with a 0.5 s follow gap) and doubled the frames in windows on the stands video.
+- Starting the trackers over at each window changes results inside windows: on the gym video two extra shots and two of 14 make/miss calls. The dev replay cannot show this, since it does not restart the trackers.
+- Three long videos were compared end to end, three minutes each, 26 shots in all, none labeled: which of the differing shots are real is read from the frames, not known. No practice session, nothing longer than three minutes, no 720p or 60 fps footage. A 30-60 minute video has not been run: its memory use, its review video and its scoring time across a hundred windows are untested.
+- Thresholds were chosen on the dev sets and on two test videos' scans: the ball-in-basket floor of 0.4 (one dev shot needs it below 0.5), the ball-to-rim size range, the still-ball rule (seen acting on one video) and the paddings. None has been checked on a holdout.
 - Clip-wide quantities are computed over the analyzed frames only: the net-motion baseline, the make/miss model's clip context, the hoop chosen per window. Two dev make/miss calls became unknown that way.
 - Court calibration with windows was not run. A fixed camera keeps its calibration across windows and a moving camera's reaches only the window its calibration frame is in (as it reached only one camera shot before); the automatic calibration takes its sample frames from inside windows. Distances on long footage are unmeasured.
 - The web page and the client report map source times into the windowed review video; that was tested as arithmetic, not in a browser.
