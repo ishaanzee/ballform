@@ -204,6 +204,75 @@ Gotchas:
 - The uploads are highlight packages: nearly every kept shot is a make. Count misses, not shots, when
   judging how far a batch goes.
 
+### where the misses are (2026-11-28)
+
+`weak.py collect` prints the make/miss balance per kind of upload. So far: highlight package (one
+game) 53 makes to 6 misses; playoff "EXTENDED" (one game) 29 to 7. Neither will ever supply misses.
+
+The NBA channel also posts whole games: about 70 "NBA Classic Game" / "Full Game" uploads of 80 to
+135 minutes, 1080p at 30 frames a second, every possession in them. They are not titled by date, so
+`run` takes the video id by hand (`weak.py run <event> --video <id>`). Eleven are from 2019 on, with
+a current scorebug:
+
+| ESPN event | YouTube id | game |
+| --- | --- | --- |
+| 401585262 | sN8v9Uus6xw | DAL@ATL 2024-01-26 |
+| 401704974 | 5U9k1U6nN-g | LAL@GSW 2024-12-25 |
+| 401657188 | qAeUUwn-A8s | MIN@DEN 2024-05-19 |
+| 401541187 | 0t7tajp0Bok | MIL@MIA 2023-04-24 |
+| 401429890 | Cm4PtLhM1pQ | BKN@BOS 2022-04-17 |
+| 401360778 | cRqEjm_OF1E | GSW@LAL 2022-03-05 |
+| 401360849 | 4Pc01w1n9Mg | BKN@ORL 2022-03-15 |
+| 401360238 | J6RT3BHHvPU | GSW@NYK 2021-12-14 |
+| 401326991 | LPDnemFoqVk | GSW@LAL 2021-05-19 |
+| 401326994 | 3fT6aYz2N9w | MEM@GSW 2021-05-21 |
+| 401161100 | 7DT_8xZwDRU | LAC@LAL 2019-12-25 |
+
+None has been run yet (the scorebug stage waited on the shared GPU lock all evening), so their
+yield, their make/miss balance and whether the 30 fps source and older bugs time as well as the
+highlight uploads are all unmeasured. A full game has about 180 attempts and 95 misses; the
+isolation filter will drop the putback sequences. Searches for third-party full games, condensed
+games and "all possessions" cuts found fan re-uploads only, which stay out.
+
+### checked by eye (2026-11-28)
+
+61 of the 95 first-batch rows (24 `high`, all 14 `medium`, 23 `low`), each looked at by a checker
+(Claude Sonnet sub-agents reading contact sheets: frames 0.1 s apart over 3 s with the weak release at
+a random place, then the next 3 s; the checker was told the kind of shot and the shooter, not the
+release or the outcome). Per level:
+
+| level | rows | release placed by the checker | within 0.75 s of the weak release | median abs. difference |
+| --- | --- | --- | --- | --- |
+| high | 24 | 19 | 17 (89%, 69-97) | 0.25 s |
+| medium | 14 | 11 | 11 (100%, 74-100) | 0.12 s |
+| low | 23 | 16 | 13 (81%, 57-93) | 0.40 s |
+
+- The 15 releases not placed: 12 are a finish in traffic or a release at the clip's first tiles (a
+  shot is under way, the ball cannot be seen at 640 px a tile), two are a shot at the right time
+  whose shooter the checker read as the other team's, and one `low` row shows no attempt in the 3 s
+  looked at. The two `high` rows that are off: a reset read 1.8 s late on ABC's Finals bug, and a
+  15-foot running pull-up the checker places 1.1 s later than the row.
+- **Make/miss: no error confirmed, and the eye check cannot measure it on these clips.** The checkers
+  called 15 of the 43 outcomes they judged differently from the row (plus 3 on shots they only partly
+  saw), every time "missed" for a weak make, 16 of the 18 three-pointers, because the score had not
+  changed when the clip ended. The scorebug's own score in the source timeline goes up by the shot's
+  points 3 to 5 s after the release in 12 of the 18, and in the other 6 the next score read is a later
+  one that includes the basket (a cut to the next play, or a free throw added). One of the 18 was looked at again in the frames (`s000`: the
+  ball drops, the defence takes it out of bounds, the bug still reads the old score 3 s after the
+  release). All 12 weak misses the checkers judged were called missed. So a 7 s clip ends before the
+  bug confirms a make: anything that reads make/miss off the clip's own scorebug will call makes
+  missed.
+
+### the shared GPU lock and YouTube (2026-11-28)
+
+- `BALLFORM_GPU_LOCK` (for example `python3 eval/staging/speed/gpulock.py`) makes `run` do its
+  scorebug reading in a child process under that lock, a long video in two turns. `--stage fetch`,
+  `ocr` and `cut` do one part each, so a wrapper can download ahead, read several games' bugs in one
+  turn and cut afterwards.
+- `BALLFORM_YTDLP_ARGS` is put in front of every yt-dlp call. With yt-dlp 2026.11.23,
+  `--ignore-config --js-runtimes node --remote-components ejs:github` downloads without any account
+  cookies; `--pause` waits between games and `--stop-on-refusal` ends the batch at the first refusal.
+
 ## fixed-camera footage (non-NBA)
 
 No play-by-play or scorebug: download with `video.py download`, find shots in
