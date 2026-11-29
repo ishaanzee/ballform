@@ -145,6 +145,12 @@ is, but its precision and false shots mean little there: a clip can hold a tip o
 play-by-play does not list. `weak.py score` reports per group (blocked or not, made or missed,
 confidence, type) and counts those extra predictions without calling them false.
 
+**Using the clips: do not read make/miss off a clip's own scorebug.** A clip ends about 3 s after the
+release, and the bug's score goes up 3 to 5 s after it, so in most clips of a make the score has not
+changed by the last frame (18 of 48 weak makes were called "missed" by eye for that reason on
+2026-11-28; see "checked by eye" below). The outcome is the `outcome` column, from the play-by-play;
+the frames show a make only as the ball dropping through the net.
+
 Measured on 2026-11-26 against the dev hand labels (`weak.py validate-clips`: each hand-labeled
 clip stands in for the game video, and the play is the one its notes quote):
 
@@ -203,6 +209,140 @@ Gotchas:
   When YouTube refuses a download ("confirm you're not a bot") `run` waits (2 minutes, longer while refusals keep coming), goes on to the next game and comes back to the refused ones in a later pass.
 - The uploads are highlight packages: nearly every kept shot is a make. Count misses, not shots, when
   judging how far a batch goes.
+
+### where the misses are (2026-11-28)
+
+`weak.py collect` prints the make/miss balance per kind of upload. So far: highlight package (one
+game) 53 makes to 6 misses; playoff "EXTENDED" (one game) 29 to 7. Neither will ever supply misses.
+
+The NBA channel also posts whole games: about 70 "NBA Classic Game" / "Full Game" uploads of 80 to
+135 minutes, 1080p at 30 frames a second, every possession in them. They are not titled by date, so
+`run` takes the video id by hand (`weak.py run <event> --video <id>`). Eleven are from 2019 on, with
+a current scorebug:
+
+| ESPN event | YouTube id | game |
+| --- | --- | --- |
+| 401585262 | sN8v9Uus6xw | DAL@ATL 2024-01-26 |
+| 401704974 | 5U9k1U6nN-g | LAL@GSW 2024-12-25 |
+| 401657188 | qAeUUwn-A8s | MIN@DEN 2024-05-19 |
+| 401541187 | 0t7tajp0Bok | MIL@MIA 2023-04-24 |
+| 401429890 | Cm4PtLhM1pQ | BKN@BOS 2022-04-17 |
+| 401360778 | cRqEjm_OF1E | GSW@LAL 2022-03-05 |
+| 401360849 | 4Pc01w1n9Mg | BKN@ORL 2022-03-15 |
+| 401360238 | J6RT3BHHvPU | GSW@NYK 2021-12-14 |
+| 401326991 | LPDnemFoqVk | GSW@LAL 2021-05-19 |
+| 401326994 | 3fT6aYz2N9w | MEM@GSW 2021-05-21 |
+| 401161100 | 7DT_8xZwDRU | LAC@LAL 2019-12-25 |
+
+All eleven, run on 2026-11-29:
+
+| game | attempts | with footage | rows | makes | misses | blocked | high / medium / low |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| DAL@ATL 2024-01-26 | 182 | 165 | 136 | 75 | 61 | 6 | 123 / 2 / 11 |
+| LAL@GSW 2024-12-25 | 180 | 174 | 106 | 45 | 61 | 5 | 76 / 13 / 17 |
+| MIN@DEN 2024-05-19 | 162 | 156 | 96 | 30 | 66 | 8 | 78 / 4 / 14 |
+| MIL@MIA 2023-04-24 | 184 | 184 | 107 | 49 | 58 | 4 | 87 / 6 / 14 |
+| BKN@BOS 2022-04-17 | 167 | 166 | 116 | 58 | 58 | 6 | 56 / 51 / 9 |
+| GSW@LAL 2022-03-05 | 181 | 181 | 139 | 68 | 71 | 8 | 63 / 62 / 14 |
+| BKN@ORL 2022-03-15 | 183 | 164 | 123 | 59 | 64 | 7 | 84 / 25 / 14 |
+| GSW@NYK 2021-12-14 | 160 | 159 | 124 | 45 | 79 | 7 | 53 / 36 / 35 |
+| GSW@LAL 2021-05-19 | 174 | 174 | 139 | 60 | 79 | 11 | 109 / 10 / 20 |
+| MEM@GSW 2021-05-21 | 192 | 192 | 128 | 59 | 69 | 7 | 97 / 12 / 19 |
+| LAC@LAL 2019-12-25 | 181 | 181 | 105 | 46 | 59 | 8 | 79 / 10 / 16 |
+
+So 120 rows a game and 55% misses (725 of 1,319), against 54 rows and 10% misses for a highlight
+package and 36 rows and 14% for a playoff "EXTENDED" upload: one full game holds as many weak
+misses as about 12 highlight packages. Of the 1,946 attempts 50 had no footage, 59 a score
+mismatch, 247 another attempt within 5 s, 253 no cut-free span and 18 a cut in the clip; 1,319
+were kept (68%). Two games (BKN@BOS, GSW@LAL 2022) needed the full-width bug read, and they and
+GSW@NYK have many `medium` rows. With the four highlight uploads the whole batch is 1,501 weak
+shots from 15 games: 755 makes, 746 misses, 88 of them blocked; 991 `high`, 272 `medium`, 238
+`low`. A full game costs a
+2.5 GB download (4 minutes), two GPU-lock turns for its scorebug (a few minutes each) and 6
+minutes of cutting. The source is 30 fps, so every frame of a clip appears twice; the finished-clip
+cut check drops the repeats first (before that fix it threw away 52 of the first game's 138 clips
+as cuts). Searches for third-party full games, condensed games and "all possessions" cuts found
+fan re-uploads only, which stay out.
+
+### Ballform on the batch (2026-11-29)
+
+`weak.py score` on the first 747 of the 1,501 clips to be analyzed (taken makes and misses in turn;
+code at 47bfaf5 plus this pipeline, shipped make/miss model; 95% intervals, matched within 0.75 s,
+2 s for game-clock rows). The rest were still running; rerun `weak.py score --runs
+eval/runs-weak/47bfaf5` for the full set.
+
+| weak shots | n | found | found and called right | make/miss right when called |
+| --- | --- | --- | --- | --- |
+| all | 747 | 575 (77.0%, 73.8-79.9) | 516 (69.1%, 65.7-72.3) | 516 of 536 (96.3%, 94.3-97.6) |
+| unblocked | 703 | 556 (79.1%, 75.9-81.9) | 501 (71.3%) | 501 of 518 (96.7%) |
+| blocked | 44 | 19 (43.2%, 29.7-57.8) | 15 (34.1%) | 15 of 18 |
+| made | 373 | 300 (80.4%, 76.1-84.1) | 272 (72.9%) | 272 of 283 (96.1%), 11 makes called missed |
+| missed | 374 | 275 (73.5%, 68.8-77.7) | 244 (65.2%) | 244 of 253 (96.4%), 9 misses called made |
+| missed, unblocked | 330 | 256 (77.6%, 72.8-81.7) | 229 (69.4%) | 229 of 235 (97.4%), 6 misses called made |
+| `high` rows only | 505 | 395 (78.2%, 74.4-81.6) | 354 (70.1%) | 354 of 364 (97.3%) |
+
+Shot type is right on 477 of 553 (86.3%), shot against rim finish on 519 (93.9%). Dunks are found
+least (13 of 25). Ballform predicted 160 other shots in these clips (0.21 a clip); some are tips
+and putbacks the play-by-play does not list, so that is not a false-shot count. The `low` rows
+score lower (77 of 117 found) partly because their release time is loose. Blocked shots are the
+gap, as on the dev set: under half are found.
+
+The make/miss model was retrained twice with these shots as extra games
+(`train_outcome_model.py --weak`) and not replaced. With 498 weak shots that carry its
+measurements (267 makes, 231 misses) the candidate, replayed on the saved runs, gave on the four
+blind holdouts (summaries only) 209 found-and-called-right of 285 with 4 wrong calls and 2 misses
+called made, against the shipped model's 212, 4 and 3; on dev 380 of 477 against 402 (the shipped
+model's thresholds call more shots there). Not at least as good everywhere, so
+`app/outcome_model.json` is unchanged.
+
+### checked by eye (2026-11-28)
+
+61 of the 95 first-batch rows (24 `high`, all 14 `medium`, 23 `low`), each looked at by a checker
+(Claude Sonnet sub-agents reading contact sheets: frames 0.1 s apart over 3 s with the weak release at
+a random place, then the next 3 s; the checker was told the kind of shot and the shooter, not the
+release or the outcome). Per level:
+
+| level | rows | release placed by the checker | within 0.75 s of the weak release | median abs. difference |
+| --- | --- | --- | --- | --- |
+| high | 24 | 19 | 17 (89%, 69-97) | 0.25 s |
+| medium | 14 | 11 | 11 (100%, 74-100) | 0.12 s |
+| low | 23 | 16 | 13 (81%, 57-93) | 0.40 s |
+
+- The 15 releases not placed: 12 are a finish in traffic or a release at the clip's first tiles (a
+  shot is under way, the ball cannot be seen at 640 px a tile), two are a shot at the right time
+  whose shooter the checker read as the other team's, and one `low` row shows no attempt in the 3 s
+  looked at. The two `high` rows that are off: a reset read 1.8 s late on ABC's Finals bug, and a
+  15-foot running pull-up the checker places 1.1 s later than the row.
+- **Make/miss: no error confirmed, and the eye check cannot measure it on these clips.** The checkers
+  called 15 of the 43 outcomes they judged differently from the row (plus 3 on shots they only partly
+  saw), every time "missed" for a weak make, 16 of the 18 three-pointers, because the score had not
+  changed when the clip ended. The scorebug's own score in the source timeline goes up by the shot's
+  points 3 to 5 s after the release in 12 of the 18, and in the other 6 the next score read is a later
+  one that includes the basket (a cut to the next play, or a free throw added). One of the 18 was looked at again in the frames (`s000`: the
+  ball drops, the defence takes it out of bounds, the bug still reads the old score 3 s after the
+  release). All 12 weak misses the checkers judged were called missed. So a 7 s clip ends before the
+  bug confirms a make: anything that reads make/miss off the clip's own scorebug will call makes
+  missed.
+
+The same check on 33 rows of the first full game (DAL@ATL 2024-01-26; 20 `high`, both `medium`, 11
+`low`; checkers told that the bug's score lags): release within 0.75 s on 17 of 18 placed `high`
+rows (94%, median difference 0.20 s), 1 of 2 `medium` and 6 of 8 `low`. The checkers disagreed on 4
+of 25 outcomes (three weak makes called missed, one weak miss called made); the bug's score over
+the next 9 s agrees with the weak row in all four. One `low` row's clip does not hold its shot at
+all (the basket was already on the bug when the clip starts: game-clock timing several seconds
+late). Both samples together, 94 rows: release within 0.75 s on 34 of 37 placed `high` rows (92%),
+12 of 13 `medium`, 19 of 24 `low`; no make/miss error confirmed; 2 of 34 `low` clips without their
+shot.
+
+### the shared GPU lock and YouTube (2026-11-28)
+
+- `BALLFORM_GPU_LOCK` (for example `python3 eval/staging/speed/gpulock.py`) makes `run` do its
+  scorebug reading in a child process under that lock, a long video in two turns. `--stage fetch`,
+  `ocr` and `cut` do one part each, so a wrapper can download ahead, read several games' bugs in one
+  turn and cut afterwards.
+- `BALLFORM_YTDLP_ARGS` is put in front of every yt-dlp call. With yt-dlp 2026.11.23,
+  `--ignore-config --js-runtimes node --remote-components ejs:github` downloads without any account
+  cookies; `--pause` waits between games and `--stop-on-refusal` ends the batch at the first refusal.
 
 ## fixed-camera footage (non-NBA)
 

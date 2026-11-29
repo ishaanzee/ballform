@@ -194,3 +194,15 @@ def test_plan_game_drops_a_game_whose_bug_disagrees_with_espn():
     rows, info = weak.plan_game(game, plays, timeline, lambda segs: {}, lambda intervals: {})
     assert rows == [] and info["agreement"] == 0 and "dropped_game" in info
     assert info["drops"]["score_mismatch"] == 5
+
+
+def test_repeated_frames_are_dropped_before_the_cut_check():
+    import numpy as np
+    rng = np.random.default_rng(0)
+    distinct = rng.integers(0, 255, (30, 90, 160), dtype=np.uint8)
+    doubled = np.repeat(distinct, 2, axis=0)             # a 30 fps source shown at 60 fps
+    frames, fps = weak.without_repeats(doubled, 59.94)
+    assert len(frames) == 30 and fps == pytest.approx(29.97)
+    assert np.array_equal(frames, distinct)
+    same, rate = weak.without_repeats(distinct, 59.94)   # a true 60 fps clip is left alone
+    assert same is distinct and rate == 59.94
