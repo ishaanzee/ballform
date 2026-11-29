@@ -48,6 +48,7 @@ from app.form_match import match as match_players
 from app.form_signature import shot_signatures
 from app.possession import decode_handlers
 from app.trajectory import floor_trajectories, measure, trajectories_json
+from app import windows as shot_windows
 
 ROOT = Path(__file__).resolve().parents[1]
 POSE_MODEL = ROOT / "models" / "pose_landmarker_lite.task"
@@ -470,11 +471,14 @@ class _OpenCVSink:
 
 def _render_review_video(source: Path, destination: Path, stride: int, shots: list, player_frames: list[dict],
                          output_fps: float, source_fps: float, rim: RimInput, handedness: str = "right",
-                         label_players: bool = False, court_polygon=None, court_map=None) -> str:
+                         label_players: bool = False, court_polygon=None, court_map=None,
+                         windows: list[tuple[int, int]] | None = None) -> str:
     """Decode the source once, draw every overlay and encode the review video once.
 
     Returns the encoder used. A failing encoder (for example no VideoToolbox)
-    is retried with the next one.
+    is retried with the next one. With ``windows`` (long footage, app/windows.py) the video
+    holds only the analyzed windows, one after the other, each frame stamped with its time in
+    the source.
     """
     capture = cv2.VideoCapture(str(source))
     width, height = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)), int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -487,7 +491,7 @@ def _render_review_video(source: Path, destination: Path, stride: int, shots: li
         last = position == len(encoders) - 1
         try:
             _draw_review_frames(source, sink, stride, shots, player_frames, output_fps, source_fps, rim,
-                                handedness, label_players, court_polygon, court_map)
+                                handedness, label_players, court_polygon, court_map, windows)
         except BaseException as exc:
             sink.abort()
             # A broken pipe means the encoder died; anything else is not its fault.
@@ -507,18 +511,20 @@ def _render_review_video(source: Path, destination: Path, stride: int, shots: li
 
 def _draw_review_frames(source: Path, sink, stride: int, shots: list, player_frames: list[dict],
                         output_fps: float, source_fps: float, rim: RimInput, handedness: str,
-                        label_players: bool, court_polygon, court_map) -> None:
+                        label_players: bool, court_polygon, court_map,
+                        windows: list[tuple[int, int]] | None = None) -> None:
     shooter_intervals = _shooter_intervals(shots, source_fps)
     label_players = label_players and any(p.track_id for f in player_frames for p in f["players"])
     capture = cv2.VideoCapture(str(source))
     if not capture.isOpened():
         raise ValueError("OpenCV could not decode this video. Try exporting it as H.264 MP4.")
     try:
-        for index, (source_frame, frame, _, _) in enumerate(_sampled_frames(capture, stride)):
+        for index, (source_frame, frame, _, _) in enumerate(_sampled_frames(capture, stride, windows=windows)):
             if index >= len(player_frames):
                 break
             frame_data = player_frames[index]
-            time_s = index / output_fps
+            # With windows the review video skips footage, so its clock is not the source's.
+            time_s = index / output_fps if windows is None else source_frame / source_fps
             # Analysis-time annotations: every visible pose, the ball and the playing area.
             for visible_pose in frame_data["drawn_poses"]:
                 _draw(frame, visible_pose, None, None, handedness)
@@ -545,9 +551,20 @@ def _draw_review_frames(source: Path, sink, stride: int, shots: list, player_fra
                     if shot.outcome in {"made", "likely made"} and shot.outcome_frame is not None:
                         _draw_make_animation(frame, frame_rim, time_s - shot.outcome_frame / source_fps,
                                              shot.outcome == "likely made")
+            if windows is not None:
+                _draw_source_time(frame, time_s)
             sink.write(frame)
     finally:
         capture.release()
+
+
+def _draw_source_time(frame: np.ndarray, time_s: float) -> None:
+    """Stamp a windowed review frame with its time in the source video."""
+    label = f"{int(time_s // 60)}:{time_s % 60:04.1f}"
+    scale = max(.6, frame.shape[0] / 900)
+    (text_w, text_h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+    cv2.rectangle(frame, (8, 8), (20 + text_w, 20 + text_h + baseline), (25, 25, 25), -1)
+    cv2.putText(frame, label, (14, 14 + text_h), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2, cv2.LINE_AA)
 
 
 def _draw_label(frame: np.ndarray, landmarks: dict[int, tuple[float, float, float]], label: str,
@@ -590,13 +607,29 @@ def _draw(frame: np.ndarray, landmarks: dict[int, tuple[float, float, float]], b
 
 
 def _sampled_frames(capture, stride: int, detector=None, executor=None,
-                    prefetch_waits: dict[int, float] | None = None):
-    """Yield source frames in order while detecting the next frame in the background."""
+                    prefetch_waits: dict[int, float] | None = None,
+                    windows: list[tuple[int, int]] | None = None):
+    """Yield source frames in order while detecting the next frame in the background.
+
+    With ``windows`` ([start, end) source frames, in order; app/windows.py) only frames inside
+    them are yielded: the frames between are skipped in the decoder without being converted.
+    """
     source_frame = -1
+    window = 0
 
     def read_next():
-        nonlocal source_frame
+        nonlocal source_frame, window
         while True:
+            if windows is not None:
+                while window < len(windows) and source_frame + 1 >= windows[window][1]:
+                    window += 1
+                if window == len(windows):
+                    return None
+                if source_frame + 1 < windows[window][0]:
+                    if not capture.grab():
+                        return None
+                    source_frame += 1
+                    continue
             ok, frame = capture.read()
             if not ok:
                 return None
@@ -747,6 +780,12 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
     cut_frames, balls, poses, player_frames, flows, flow_rims = (
         inputs[k] for k in ("cut_frames", "balls", "poses", "player_frames", "flows", "flow_rims"))
     calibration, court_landmarks = inputs["calibration"], inputs["court_landmarks"]
+    # Long footage analyzed in windows (app/windows.py): each window's first frame is in
+    # cut_frames, since tracking starts over there. A fixed camera's court does not move in the
+    # skipped footage, so its court mapping breaks only at the camera's own cuts.
+    window_starts = {start for start, _ in inputs.get("windows") or ()}
+    court_cuts = ([cut for cut in cut_frames if cut not in window_starts]
+                  if window_starts and profile in COURT_PROFILES else cut_frames)
     court_seconds = None
     observed_balls = list(balls)
     handler_method = os.environ.get("BALLFORM_HANDLER", "smoothed")
@@ -761,7 +800,7 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
         court_map = _cached_court_map(court_map_cache) if court_map_cache else None
         if court_map is None:
             court_map = build_court_map(input_path, calibration, anchor_frame(court_landmarks, fps, total),
-                                        player_frames, cut_frames, width, height, total,
+                                        player_frames, court_cuts, width, height, total,
                                         fixed=profile in COURT_PROFILES)
             if court_map_cache:
                 _save_court_map(court_map, court_map_cache)
@@ -1007,12 +1046,27 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     # Preserve more release/contest detail than the original 15 FPS pipeline.
     stride = max(1, int(np.ceil(fps / 30.0)))
     analyzed_fps = fps / stride
+    stage_times["model_loading_and_setup"] = time.perf_counter() - stage_started
+    # Long footage: a detector-only scan finds where a shot can be, and the frame loop below
+    # reads only those windows (app/windows.py). None on shorter clips, which run as before.
+    frame_windows = scan_report = None
+    if shot_windows.applies(game_mode, total / fps, isinstance(ball_model, BasketballDetector)):
+        stage_started = time.perf_counter()
+        report(.02, "Scanning the video for shots")
+        scanned, scan_report = shot_windows.scan(
+            input_path, ball_model, fps, stride,
+            progress=lambda done: report(.02 + .03 * done, "Scanning the video for shots"), aspect=width / height)
+        frame_windows, coverage = shot_windows.find(scanned, scan_report["frames_read"], fps, width / height, stride,
+                                                    fixed_camera=profile in COURT_PROFILES)
+        scan_report.update(coverage)
+        stage_times["scan"] = time.perf_counter() - stage_started
     # Without landmarks from the page, calibrate from frames across the clip, fitted in other
     # processes while the frame loop runs (court_detect.ClipCalibration).
-    clip_calibration = (ClipCalibration(input_path, total, fps, width, height, court_standard, stride)
+    clip_calibration = (ClipCalibration(input_path, total, fps, width, height, court_standard, stride,
+                                        frames=shot_windows.calibration_frames(frame_windows, total, fps, stride)
+                                        if frame_windows is not None else None)
                         if auto_court and game_mode and calibration is None else None)
     court_auto = None
-    stage_times["model_loading_and_setup"] = time.perf_counter() - stage_started
 
     options = None if game_mode else mp.tasks.vision.PoseLandmarkerOptions(
         # Explicit CPU delegate avoids MediaPipe attempting to create a Metal/OpenGL
@@ -1090,13 +1144,28 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         prefetch_executor = (resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="ballform-next-frame"))
                              if prefetch_detector else None)
         frame_no = -1
+        window_starts = {start for start, _ in frame_windows[1:]} if frame_windows else ()
         for frame_no, frame, prefetched_objects, prefetch_seconds in _sampled_frames(
-                capture, stride, prefetch_detector, prefetch_executor, prefetch_waits):
+                capture, stride, prefetch_detector, prefetch_executor, prefetch_waits, frame_windows):
             if prefetched_objects is not None:
                 prefetched_frames += 1
                 prefetch_ball_seconds += prefetch_seconds
             time_s = frame_no / fps
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if frame_no in window_starts:
+                # A new window of long footage: everything tracked from frame to frame starts
+                # over, as it does at a camera cut, and scoring treats the window as its own shot
+                # of the camera.
+                cut_frames.append(frame_no)
+                cut_detector = CutDetector()
+                pose_tracker.reset()
+                handler_tracker.reset()
+                previous_ball = prior_ball = previous_gray = None
+                court_vision.rims = []
+                if court_vision.static_filter:
+                    court_vision.static_filter.reset()
+                if court_vision.hoops:
+                    court_vision.hoops.reset()
             cut_frame = cut_detector.observe(frame_no, gray) if cut_detector else None
             if cut_frame is not None:
                 cut_frames.append(cut_frame)
@@ -1186,6 +1255,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
               "calibration": calibration, "court_landmarks": court_landmarks, "game_mode": game_mode,
               # Optional: runs saved before 2026-11-06 lack it, and scoring does not read it.
               "ball_candidates": ball_candidates}
+    if frame_windows is not None:
+        inputs["windows"] = frame_windows
     if os.environ.get("BALLFORM_SAVE_SCORING_INPUTS"):
         # Saved before scoring mutates identities, so a replay starts from the same state.
         save_scoring_inputs(inputs, output_dir / SCORING_INPUTS)
@@ -1204,7 +1275,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     review_encoder = _render_review_video(
         input_path, output_dir / "annotated.mp4", stride, shots, player_frames, analyzed_fps, fps, scoring_rim,
         handedness, label_players=game_mode, court_map=court_map,
-        court_polygon=np.rint(np.asarray(court) * (width, height)).astype(np.int32) if court else None)
+        court_polygon=np.rint(np.asarray(court) * (width, height)).astype(np.int32) if court else None,
+        windows=frame_windows)
     stage_times["review_video"] = time.perf_counter() - stage_started
     if court_vision:
         stage_times["pose_inference_and_readback"] = court_vision.timing_seconds["pose"]
@@ -1234,6 +1306,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                         "selected_ball_from_side_crop": court_vision.side_crop_ball_selected.get(f["frame"], False)}
                        for f in player_frames],
         }, indent=2))
+    # A window's first frame is in cut_frames for scoring; the report counts the camera's cuts.
+    camera_cuts = [f for f in cut_frames if f not in window_starts] if frame_windows else cut_frames
     result = {
         "video": {"duration_s": round(total / fps, 2), "fps": round(fps, 2), "resolution": f"{width}×{height}",
                   "analyzed_fps": round(analyzed_fps, 2)},
@@ -1279,7 +1353,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                         "multi_player_frames": sum(len(p["players"]) > 2 for p in player_frames),
                         "max_players_visible": max((len(p["players"]) for p in player_frames), default=0),
                         "max_people_detected": max(raw_people_counts, default=0),
-                        "scene_cuts": len(cut_frames), "scene_cut_times_s": [round(f / fps, 3) for f in cut_frames],
+                        "scene_cuts": len(camera_cuts), "scene_cut_times_s": [round(f / fps, 3) for f in camera_cuts],
                         "court_filtered": court is not None,
                         "ball_detections": len(observed_balls),
                         "handler_observed_frames": sum(f["handler"] is not None and f["handler"].source == "observed"
@@ -1333,6 +1407,23 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         ],
         "annotated_video": "annotated.mp4",
     }
+    if frame_windows is not None:
+        # Only present for long footage; shorter clips report exactly what they did before.
+        result["windowed"] = {
+            "note": "Long footage: a detector-only scan found where a shot could be and only those windows got "
+                    "the full analysis. Shot times and frames are the source video's. The review video holds "
+                    "the windows one after another; each frame is stamped with its source time.",
+            "windows": shot_windows.timeline(frame_windows, fps, stride),
+            "analyzed_frames": len(player_frames),
+            "analyzed_share": round(len(player_frames) / max(1, scan_report["frames_without_windows"]), 4)}
+        result["diagnostics"]["scan"] = scan_report
+        result["limitations"].append(
+            f"This video was long enough to be scanned first: {len(frame_windows)} windows covering "
+            f"{scan_report['window_seconds']:.0f} s of {total / fps:.0f} s got the full analysis, chosen where the "
+            "basketball detector, looking at the whole frame ten times a second, saw the ball at a hoop, a ball in "
+            "the basket or, on a fixed camera, a ball going up. A shot it saw none of those for is not in a window "
+            "and is not reported, and player identities start over in each window. "
+            f"Set {shot_windows.ENV}=0 to analyze every frame.")
     if mode == "form_match":
         tilt = camera_tilt(input_path, poses)
         signatures = shot_signatures(poses, width / height, handedness, tilt or 0.0)

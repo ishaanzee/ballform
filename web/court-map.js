@@ -3,7 +3,7 @@
 window.courtMap = (() => {
   const svgNS = 'http://www.w3.org/2000/svg', q = s => document.querySelector(s);
   const UNIT = 10, PAD = 12, TRAIL_S = 1.5;   // svg units per foot
-  let templates = null, data = null, players = [], lastTime = -1, token = 0;
+  let templates = null, data = null, players = [], lastTime = -1, token = 0, windows = null;
   const loadTemplates = () => templates ? Promise.resolve(templates)
     : fetch('/assets/court-template.json').then(r => r.json()).then(t => (templates = t));
   const el = (name, attrs = {}, parent) => {
@@ -32,6 +32,8 @@ window.courtMap = (() => {
     const court = courts[payload.standard];
     if (mine !== token || !court || !payload.tracks.length) return;
     data = payload;
+    // Long footage: the review video holds only the analyzed windows; map its clock to the source's.
+    windows = result.windowed?.windows || null;
     build(court);
     q('#courtMap').classList.remove('hidden');
     q('#reviewRow').classList.add('with-map');
@@ -89,11 +91,18 @@ window.courtMap = (() => {
     return [track.x[lo] + (track.x[hi] - track.x[lo]) * u, track.y[lo] + (track.y[hi] - track.y[lo]) * u];
   }
 
+  function sourceTime(t) {
+    if (!windows?.length) return t;
+    const row = windows.find(w => t < w.review_start_s + w.end_s - w.start_s) || windows[windows.length - 1];
+    return row.start_s + Math.min(Math.max(0, t - row.review_start_s), row.end_s - row.start_s);
+  }
+
   function draw() {
     requestAnimationFrame(draw);
     const video = q('#annotated');
     if (!data || !video || video.currentTime === lastTime) return;
-    const now = lastTime = video.currentTime, frame = now * data.fps, trails = q('#courtMapTrails').checked;
+    lastTime = video.currentTime;
+    const now = sourceTime(lastTime), frame = now * data.fps, trails = q('#courtMapTrails').checked;
     const shot = data.shots.find(s => s.release_s != null && now >= (s.start_s ?? s.release_s) - .5 && now <= (s.end_s ?? s.release_s + 1));
     for (const {track, group, trail, ring, court} of players) {
       const half = court.length / 2, inside = p => p && p[1] <= half && Math.abs(p[0]) <= court.width / 2 + 3 && p[1] >= -3;

@@ -18,6 +18,8 @@ from pathlib import Path
 
 import cv2
 
+from app.windows import review_time
+
 ROOT = Path(__file__).resolve().parents[1]
 THUMB_WIDTH = 640
 
@@ -320,7 +322,9 @@ def build_client_report(job_dir: Path, prepared_for: str = "") -> str:
     result = json.loads(result_path.read_text())
     video = job_dir / (result.get("annotated_video") or "annotated.mp4")
     shots = result.get("shots") or []
-    thumbs = (release_thumbnails(video, [s["release_s"] for s in shots])
+    # Long footage: the annotated video holds only the analyzed windows (app/windows.py).
+    rows = (result.get("windowed") or {}).get("windows")
+    thumbs = (release_thumbnails(video, [review_time(rows, s["release_s"]) for s in shots])
               if video.exists() else [None] * len(shots))
     return render_client_report(
         result, thumbs,
