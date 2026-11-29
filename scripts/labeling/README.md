@@ -145,6 +145,12 @@ is, but its precision and false shots mean little there: a clip can hold a tip o
 play-by-play does not list. `weak.py score` reports per group (blocked or not, made or missed,
 confidence, type) and counts those extra predictions without calling them false.
 
+**Using the clips: do not read make/miss off a clip's own scorebug.** A clip ends about 3 s after the
+release, and the bug's score goes up 3 to 5 s after it, so in most clips of a make the score has not
+changed by the last frame (18 of 48 weak makes were called "missed" by eye for that reason on
+2026-11-28; see "checked by eye" below). The outcome is the `outcome` column, from the play-by-play;
+the frames show a make only as the ball dropping through the net.
+
 Measured on 2026-11-26 against the dev hand labels (`weak.py validate-clips`: each hand-labeled
 clip stands in for the game video, and the play is the one its notes quote):
 
