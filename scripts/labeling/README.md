@@ -264,6 +264,37 @@ cut check drops the repeats first (before that fix it threw away 52 of the first
 as cuts). Searches for third-party full games, condensed games and "all possessions" cuts found
 fan re-uploads only, which stay out.
 
+### Ballform on the batch (2026-11-29)
+
+`weak.py score` on the first 747 of the 1,501 clips to be analyzed (taken makes and misses in turn;
+code at 47bfaf5 plus this pipeline, shipped make/miss model; 95% intervals, matched within 0.75 s,
+2 s for game-clock rows). The rest were still running; rerun `weak.py score --runs
+eval/runs-weak/47bfaf5` for the full set.
+
+| weak shots | n | found | found and called right | make/miss right when called |
+| --- | --- | --- | --- | --- |
+| all | 747 | 575 (77.0%, 73.8-79.9) | 516 (69.1%, 65.7-72.3) | 516 of 536 (96.3%, 94.3-97.6) |
+| unblocked | 703 | 556 (79.1%, 75.9-81.9) | 501 (71.3%) | 501 of 518 (96.7%) |
+| blocked | 44 | 19 (43.2%, 29.7-57.8) | 15 (34.1%) | 15 of 18 |
+| made | 373 | 300 (80.4%, 76.1-84.1) | 272 (72.9%) | 272 of 283 (96.1%), 11 makes called missed |
+| missed | 374 | 275 (73.5%, 68.8-77.7) | 244 (65.2%) | 244 of 253 (96.4%), 9 misses called made |
+| missed, unblocked | 330 | 256 (77.6%, 72.8-81.7) | 229 (69.4%) | 229 of 235 (97.4%), 6 misses called made |
+| `high` rows only | 505 | 395 (78.2%, 74.4-81.6) | 354 (70.1%) | 354 of 364 (97.3%) |
+
+Shot type is right on 477 of 553 (86.3%), shot against rim finish on 519 (93.9%). Dunks are found
+least (13 of 25). Ballform predicted 160 other shots in these clips (0.21 a clip); some are tips
+and putbacks the play-by-play does not list, so that is not a false-shot count. The `low` rows
+score lower (77 of 117 found) partly because their release time is loose. Blocked shots are the
+gap, as on the dev set: under half are found.
+
+The make/miss model was retrained twice with these shots as extra games
+(`train_outcome_model.py --weak`) and not replaced. With 498 weak shots that carry its
+measurements (267 makes, 231 misses) the candidate, replayed on the saved runs, gave on the four
+blind holdouts (summaries only) 209 found-and-called-right of 285 with 4 wrong calls and 2 misses
+called made, against the shipped model's 212, 4 and 3; on dev 380 of 477 against 402 (the shipped
+model's thresholds call more shots there). Not at least as good everywhere, so
+`app/outcome_model.json` is unchanged.
+
 ### checked by eye (2026-11-28)
 
 61 of the 95 first-batch rows (24 `high`, all 14 `medium`, 23 `low`), each looked at by a checker
