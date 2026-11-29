@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -33,8 +35,15 @@ FIELDS = "%(id)s\t%(channel)s\t%(channel_id)s\t%(duration)s\t%(title)s"
 FORMAT = "312/bv*[vcodec^=avc1][height<=1080][fps>30]/bv*[vcodec^=avc1][height<=1080]"
 
 
+def ytdlp() -> list[str]:
+    """The yt-dlp command. BALLFORM_YTDLP_ARGS (shell syntax) goes first, e.g.
+    '--ignore-config --js-runtimes node --remote-components ejs:github' to leave the user's
+    yt-dlp config, and any browser cookies it names, out of it."""
+    return ["yt-dlp", *shlex.split(os.environ.get("BALLFORM_YTDLP_ARGS", ""))]
+
+
 def search(query: str, count: int = 10) -> list[dict]:
-    out = subprocess.run(["yt-dlp", "--flat-playlist", "--no-warnings", "--print", FIELDS,
+    out = subprocess.run([*ytdlp(), "--flat-playlist", "--no-warnings", "--print", FIELDS,
                           f"ytsearch{count}:{query}"], capture_output=True, text=True, timeout=120)
     found = []
     for line in out.stdout.splitlines():
@@ -56,7 +65,7 @@ def date_words(date: str) -> list[str]:
 
 
 def upload_date(video_id: str) -> str:
-    out = subprocess.run(["yt-dlp", "--no-warnings", "--skip-download", "--print", "%(upload_date)s",
+    out = subprocess.run([*ytdlp(), "--no-warnings", "--skip-download", "--print", "%(upload_date)s",
                           f"https://www.youtube.com/watch?v={video_id}"], capture_output=True, text=True, timeout=120)
     return out.stdout.strip()
 
@@ -134,7 +143,7 @@ def download(video_id: str, dest: Path, sections: str | None = None) -> int:
     if target.exists() and target.stat().st_size > 0 and not sections:
         print(f"already downloaded: {target}  {probe(target)}")
         return 0
-    cmd = ["yt-dlp", "--no-warnings", "--no-playlist", "-f", FORMAT, "-N", "16", "--retries", "15",
+    cmd = [*ytdlp(), "--no-warnings", "--no-playlist", "-f", FORMAT, "-N", "16", "--retries", "15",
            "--fragment-retries", "30", "--retry-sleep", "fragment:exp=1:10", "--socket-timeout", "20",
            "--no-progress", "-o", str(dest / f"{video_id}.%(ext)s"), "--remux-video", "mp4"]
     if sections:

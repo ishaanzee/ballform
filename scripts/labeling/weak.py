@@ -48,6 +48,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -590,8 +591,12 @@ def cut_clip(source: Path, row: dict, jobs_dir: Path) -> str | None:
 
 def process_game(event: str, allow_excluded: bool = False, workers: int = 6, keep_video: bool = False,
                  video_id: str | None = None, encoders: int = 3, cut: bool = True,
-                 retry_no_video: bool = False) -> dict:
-    """Every step for one game; safe to rerun. Returns the game's status."""
+                 retry_no_video: bool = False, stage: str = "all", ocr_step: float = 1.0) -> dict:
+    """Every step for one game; safe to rerun. Returns the game's status. ``stage`` "ocr" does
+    only the scorebug reading and the plan (games/<event>/plan.json), for a video already
+    downloaded: with BALLFORM_GPU_LOCK set (a command that runs its arguments holding a lock,
+    such as 'python3 eval/staging/speed/gpulock.py'), the full run does that stage in a child
+    process under the lock, so Apple Vision shares the accelerator in short turns."""
     event = str(event)
     path = status_path(event)
     status = json.loads(path.read_text()) if path.exists() else {"event": event}
@@ -614,6 +619,9 @@ def process_game(event: str, allow_excluded: bool = False, workers: int = 6, kee
             return finish(skipped=f"excluded: {why}")
     all_plays = pbp.plays(summary)
     video_id = video_id or status.get("video_id")
+    if video_id and status.get("video_id") != video_id:
+        status.update(video_id=video_id, video_title="(given with --video)")
+        write_json(path, status)
     if not video_id:
         found = best_video(game)
         if found is None:
@@ -627,6 +635,8 @@ def process_game(event: str, allow_excluded: bool = False, workers: int = 6, kee
             return finish(skipped=f"excluded: {why}")
     timeline_path = WEAK_DIR / "scorebug" / f"{video_id}.json"
     source = WEAK_DIR / "video" / f"{video_id}.mp4"
+    if not source.exists() and stage in ("ocr", "ocr-pre", "cut"):
+        return status  # those parts never download
     if not source.exists():
         log(event, f"{game.tag}: downloading {video_id}")
         if download(video_id, WEAK_DIR / "video") is None:
@@ -634,6 +644,9 @@ def process_game(event: str, allow_excluded: bool = False, workers: int = 6, kee
             write_json(path, status)
             log(event, "download failed; rerun later")
             return status
+    if "video_minutes" not in status:
+        status["video_minutes"] = round(clips.probe(source)["duration"] / 60, 1)
+        write_json(path, status)
     cuts_cache = timeline_path.with_suffix(".cuts.json")
     dense_cache = path.with_name("dense.json")
 
@@ -643,19 +656,51 @@ def process_game(event: str, allow_excluded: bool = False, workers: int = 6, kee
             lambda segs: scorebug.segment_cuts(timeline["video"], _unique(segs), cuts_cache) if segs else {},
             lambda intervals: dense_readings(source, timeline, intervals, dense_cache, workers))
 
-    timeline = timeline_of(source, event, timeline_path, workers)
-    rows, info = plan(timeline)
-    region = timeline.get("region")
-    if info.get("dropped_game") and region and not status.get("wide_bug"):
-        # A one-row bug wider than scorebug.locate's box (ESPN's and ABC's: the away score sits far
-        # from the clock): read the whole width of the bug's rows once more before giving up.
-        width = scorebug.video_info(source)[2]
-        for stale in (timeline_path, timeline_path.with_suffix(".ocr.json"), dense_cache):
-            stale.unlink(missing_ok=True)
-        log(event, f"{info['dropped_game']}; reading the bug again across the frame's width")
-        timeline = timeline_of(source, event, timeline_path, workers, [0, region[1], width, region[3]])
-        status["wide_bug"] = True
+    plan_path = path.with_name("plan.json")
+    if stage == "fetch":  # play-by-play and video only: downloads can run ahead of the lock
+        status["fetched"] = True
+        write_json(path, status)
+        return status
+    if stage == "ocr-pre":
+        scorebug.build(argparse.Namespace(video=source, event=event, step=float(ocr_step), workers=workers,
+                                          out=timeline_path, region=None, full=False, fresh=False))
+        timeline_path.unlink(missing_ok=True)  # only the per-frame OCR cache is wanted
+        return status
+    lock = shlex.split(os.environ.get("BALLFORM_GPU_LOCK", ""))
+    if stage == "all" and lock and not plan_path.exists():
+        child = lock + [sys.executable, str(Path(__file__).resolve()), "run", event, "--workers", str(workers),
+                        "--video", video_id] + (["--allow-excluded"] if allow_excluded else [])
+        # A long video is read in two turns (every 2nd second, then all: the OCR cache keeps each
+        # frame), so no turn holds the lock for long.
+        minutes = clips.probe(source)["duration"] / 60
+        for step in ([2] if minutes > 25 else []) if not timeline_path.exists() else []:
+            subprocess.call(child + ["--stage", "ocr-pre", "--ocr-step", str(step)])
+        if subprocess.call(child + ["--stage", "ocr"]) or not plan_path.exists():
+            raise RuntimeError("the scorebug stage failed")
+    if stage == "cut" and not plan_path.exists():
+        return status
+    if stage in ("all", "cut") and plan_path.exists():
+        saved = json.loads(plan_path.read_text())
+        rows, info = saved["rows"], saved["info"]
+        if saved.get("wide_bug"):
+            status["wide_bug"] = True
+    else:
+        timeline = timeline_of(source, event, timeline_path, workers)
         rows, info = plan(timeline)
+        region = timeline.get("region")
+        if info.get("dropped_game") and region and not status.get("wide_bug"):
+            # A one-row bug wider than scorebug.locate's box (ESPN's and ABC's: the away score sits
+            # far from the clock): read the whole width of the bug's rows once more before giving up.
+            width = scorebug.video_info(source)[2]
+            for stale in (timeline_path, timeline_path.with_suffix(".ocr.json"), dense_cache):
+                stale.unlink(missing_ok=True)
+            log(event, f"{info['dropped_game']}; reading the bug again across the frame's width")
+            timeline = timeline_of(source, event, timeline_path, workers, [0, region[1], width, region[3]])
+            status["wide_bug"] = True
+            rows, info = plan(timeline)
+        write_json(plan_path, {"rows": rows, "info": info, "wide_bug": bool(status.get("wide_bug"))})
+        if stage == "ocr":
+            return status
     status.update(info)
     kept = []
     if not cut:  # rows only, to check the timing against hand labels
@@ -690,21 +735,33 @@ def _unique(segs: list[dict]) -> list[dict]:
 
 def cmd_run(args) -> int:
     refused = [0]  # downloads YouTube refused in a row, across games
+    stop = [False]
 
     def one(event):
+        if stop[0]:
+            return {"event": event, "again": True}
         try:
             status = process_game(event, args.allow_excluded, args.workers, args.keep_video,
                                   encoders=args.encoders, cut=not args.no_clips,
-                                  retry_no_video=args.retry_no_video)
+                                  retry_no_video=args.retry_no_video, stage=args.stage,
+                                  ocr_step=args.ocr_step, video_id=args.video)
         except SystemExit as exc:  # the labeling tools exit on bad input; keep the batch going
             log(event, f"failed: {exc}")
             return {"event": event, "failed": True}
         except Exception as exc:
             log(event, f"failed: {type(exc).__name__}: {exc}")
             return {"event": event, "failed": True}
-        if status.get("done"):
+        fetched = args.stage == "fetch" and status.get("fetched")
+        if status.get("done") or args.stage in ("ocr", "ocr-pre", "cut") or fetched:
             refused[0] = 0
+            if (status.get("video_id") and not status.get("skipped") and args.pause
+                    and (fetched or (args.stage == "all" and not status.get("fetched")))):
+                time.sleep(args.pause)  # be gentle with YouTube between games
             return status
+        if args.stop_on_refusal:
+            log(event, "YouTube refused the download; stopping (--stop-on-refusal)")
+            stop[0] = True
+            return {"event": event, "again": True}
         # YouTube refused the download (rate limit, "confirm you're not a bot"). It refuses some
         # videos and serves the next, so go on to another game, after a pause that grows while
         # refusals keep coming; the game is tried again on the next pass.
@@ -721,7 +778,7 @@ def cmd_run(args) -> int:
             for event, result in zip(todo, pool.map(one, todo)):
                 results[event] = result
         todo = [event for event in todo if results[event].get("again")]
-        if not todo:
+        if not todo or stop[0]:
             break
     done = [r for r in results.values() if r.get("done") and not r.get("skipped")]
     print(f"{len(done)} of {len(results)} games gave rows: {sum(r.get('rows', 0) for r in done)} shots"
@@ -784,7 +841,23 @@ def cmd_collect(args) -> int:
         print(f"  kept: {sum(s.get('rows', 0) for s in used)} ({100 * sum(s.get('rows', 0) for s in used) / total:.1f}%)")
     for reason in sorted({s["skipped"].split(":")[0] for s in statuses if s.get("skipped")}):
         print(f"  games skipped, {reason}: {sum(1 for s in statuses if (s.get('skipped') or '').startswith(reason))}")
+    print("by kind of upload (makes / misses / blocked among the misses):")
+    for kind in ("highlights", "playoff EXTENDED", "full game"):
+        part = [s for s in used if source_kind(s) == kind and not s.get("dropped_game")]
+        if part:
+            n, made = sum(s.get("rows", 0) for s in part), sum(s.get("made", 0) for s in part)
+            attempts = sum(s["field_goals"] for s in part)
+            print(f"  {kind}: {len(part)} games, {n} shots of {attempts} attempts ({100 * n / attempts:.0f}%), "
+                  f"{n / len(part):.0f} a game: {made} makes / {n - made} misses ({100 * (n - made) / max(n, 1):.0f}% misses) / "
+                  f"{sum(s.get('blocked', 0) for s in part)} blocked")
     return 0
+
+
+def source_kind(status: dict) -> str:
+    """What kind of upload a game's rows came from, by its length: a highlight package (under
+    40 min), a playoff 'EXTENDED' upload (highlights, then press conferences) or a full game."""
+    minutes = status.get("video_minutes") or 0
+    return "full game" if minutes >= 70 else "playoff EXTENDED" if minutes >= 40 else "highlights"
 
 
 def cmd_analyze(args) -> int:
@@ -1120,6 +1193,16 @@ def main(argv: list[str] | None = None) -> int:
                    help="minutes to wait after YouTube refuses a download, times the refusals in a row, "
                         "at most 30 (default 2)")
     r.add_argument("--download-tries", type=int, default=3, help="passes over the games YouTube refused (default 3)")
+    r.add_argument("--stage", choices=["all", "fetch", "ocr", "ocr-pre", "cut"], default="all",
+                   help="all (default), or one part of it so a wrapper can hold a shared GPU lock only for the "
+                        "scorebug reading: fetch (play-by-play and download), ocr (scorebug and plan; ocr-pre "
+                        "with --ocr-step reads a long video's frames ahead), cut (clips and rows)")
+    r.add_argument("--ocr-step", type=float, default=1.0, help=argparse.SUPPRESS)
+    r.add_argument("--video", help="YouTube id to use instead of searching (one event): for the NBA channel's "
+                                   "full 'Classic Game' uploads, which keep the misses and are not titled by date")
+    r.add_argument("--pause", type=float, default=0., help="seconds to wait after each game with a download")
+    r.add_argument("--stop-on-refusal", action="store_true",
+                   help="stop the whole batch the first time YouTube refuses a download")
     r.add_argument("--retry-no-video", action="store_true",
                    help="search again for games where no upload was found (YouTube's search varies)")
     g = sub.add_parser("games", help="list ESPN events on the given dates (YYYY-MM-DD)")
