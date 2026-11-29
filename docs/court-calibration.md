@@ -80,7 +80,7 @@ The labeled clips (`eval/labels.csv`, 101 NBA broadcast clips, 1080p and 720p) h
 
 Merged with the other 2026-10-15 rules (`docs/game-mode.md`), 105 of 125 labeled distances are measured at 2.13 ft mean error (median 1.4), 182 of 212 zones are right and two or three on 204. Most of the largest errors left come from a closing-out defender picked as the shooter (`6581`, `5f3e`, `9e73`, `8046`, `567b`: four of the five worst distances) or from the shooter's feet hidden behind a defender in front; eight zone labels disagree with their own play-by-play coordinates, and on three (`0bd8`, `fff8`, `913a`) the measurement agrees with the coordinates.
 
-To redo it: `uv run python scripts/auto_court_landmarks.py` (one to two CPU minutes per clip, several clips in parallel), then `uv run --inexact ballform-eval --replay`.
+To redo it: `uv run python scripts/auto_court_landmarks.py` (one to two CPU minutes per clip before the 2026-11-28 speed-up of the fit, see `docs/performance.md`; `--workers` clips in parallel, by default the cores less two), then `uv run --inexact ballform-eval --replay`.
 
 ## court map
 

@@ -263,3 +263,49 @@ def test_compare_leaves_out_a_clip_that_failed_in_one_run(tmp_path):
     assert paired["false_shots_not_compared"] == 1 and paired["metrics"]["false_shots"]["gains"] == 0
     assert paired["metrics"]["found_and_called_right"] == {"before": 1, "after": 1, "of": 1, "gains": 0, "losses": 0,
                                                            "p": 1.0}
+
+
+def test_an_overlapped_rerun_starts_the_next_clips_frame_loop_while_the_last_clip_finishes(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    import app.evaluation as evaluation
+    from app.analyzer import FRAME_LOOP_DONE
+
+    labels = read_labels_from(tmp_path, "a,1.0,made,,,,,,\nb,1.0,made,,,,,,\nc,1.0,made,,,,,,\nd,,,,,,,,\n")
+    for job in "abcd":
+        write_job(tmp_path / "jobs", job, [], duration_s=7.)
+    events, lock, in_loop = [], threading.Lock(), []
+
+    def fake_rerun(job_id, jobs_dir, runs_dir, court_landmarks=None, progress=None):
+        progress = progress or (lambda _value, _message: None)
+        with lock:
+            in_loop.append(job_id)
+            assert in_loop == [job_id], "two clips ran their models at once"
+            events.append(("loop", job_id))
+        time.sleep(.05)
+        if job_id == "c":
+            with lock:
+                in_loop.remove(job_id)
+            raise ValueError("no input video")  # its turn is still handed on
+        progress(FRAME_LOOP_DONE - .1, "Analyzing frame 100 of 200")
+        with lock:
+            in_loop.remove(job_id)
+        progress(FRAME_LOOP_DONE, "Frames analyzed")
+        time.sleep(.2)  # court following, scoring, review video
+        with lock:
+            events.append(("done", job_id))
+        return {"shots": [shot(1.0)] if job_id != "d" else [], "video": {"duration_s": 7.}}
+
+    monkeypatch.setattr(evaluation, "rerun", fake_rerun)
+    clips = evaluate(labels, tmp_path / "jobs", .75, tmp_path / "runs", how="rerun", overlap=True)
+    assert [clip.job_id for clip in clips] == list("abcd")
+    assert [clip.error for clip in clips] == [None, None, "ValueError: no input video", None]
+    assert [len(clip.matches) for clip in clips] == [1, 1, 0, 0]
+    assert [job for kind, job in events if kind == "loop"] == list("abcd")  # frame loops in label order
+    assert events.index(("loop", "b")) < events.index(("done", "a"))        # b's began while a finished
+
+    # Without it, as before: each clip is done before the next begins.
+    events.clear()
+    evaluate(labels, tmp_path / "jobs", .75, tmp_path / "runs", how="rerun")
+    assert events.index(("done", "a")) < events.index(("loop", "b"))

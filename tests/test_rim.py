@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 import pytest
 
-from app.rim import _tiles, detect_fixed_rim, fixed_hoop_candidates, rim_candidates, track_detected_rims
+from app.rim import _frames_backward, _tiles, detect_fixed_rim, fixed_hoop_candidates, rim_candidates, track_detected_rims
 
 
 def rim(x, y=.3, w=.03, h=.01, conf=.85):
@@ -322,3 +322,37 @@ def test_single_shooter_hoop_must_be_one_the_ball_comes_down_onto():
     # A shot at a hoop further on falls from its apex high over the lamp: not an arrival at it.
     falling_over = {f: (.365, .05 + .005 * (f - 20), .8) for f in range(20, 40)}
     assert track_detected_rims(lamp, [], balls=falling_over, needs_ball=True)[0] == {}
+
+
+def test_frames_going_backward_are_read_in_runs_and_are_the_frames_a_seek_gives(tmp_path, monkeypatch):
+    import app.rim as rim_module
+    path = tmp_path / "numbered.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (64, 48))
+    for n in range(23):
+        image = np.zeros((48, 64, 3), np.uint8)
+        image[:, 2 * n:2 * n + 16] = 255
+        writer.write(image)
+    writer.release()
+    monkeypatch.setattr(rim_module, "BACKWARD_CHUNK_MB", 5 * 64 * 48 * 3 / 1e6)  # five frames at a time
+    capture = cv2.VideoCapture(str(path))
+    seeks = []
+    real_set = capture.set
+
+    class Counting:
+        def set(self, prop, value):
+            seeks.append(value)
+            return real_set(prop, value)
+
+        def read(self):
+            return capture.read()
+
+    backward = list(_frames_backward(Counting(), 24, 64, 48))  # the video ends two frames early
+    capture.release()
+    assert [frame for frame, _ in backward] == list(range(24, -1, -1))
+    assert backward[0][1] is None and backward[1][1] is None  # frames 24 and 23 do not exist
+    assert seeks == [20, 15, 10, 5, 0]  # one seek per run, not one per frame
+    reference = cv2.VideoCapture(str(path))
+    for frame, image in backward[2:]:
+        reference.set(cv2.CAP_PROP_POS_FRAMES, frame)
+        assert np.array_equal(image, reference.read()[1]), frame
+    reference.release()

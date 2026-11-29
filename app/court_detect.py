@@ -34,6 +34,7 @@ No learned model is involved; the only inputs are the frame and the court standa
 """
 from __future__ import annotations
 
+import functools
 import itertools
 import logging
 import math
@@ -377,9 +378,18 @@ def _hypotheses_two_two(families, court: Template, width: int, height: int, batc
     """Two lines of each floor direction matched to two template lines of each."""
     along, across = _template_lines(court)
     scale_src, scale_dst = 50., float(max(width, height))
+    # Every way to name the four lines, the same for each four detected lines: built once as
+    # arrays and repeated per four, where a Python list entry per hypothesis took most of the
+    # time on frames with many lines. The corners are ordered (i,k), (i,l), (j,k), (j,l).
+    names = [(ta, tb, tc, td) for ta, tb in itertools.permutations(across, 2)
+             for tc, td in itertools.permutations(along, 2)]
+    name_src = np.asarray([[(tc[1], ta[1]), (td[1], ta[1]), (tc[1], tb[1]), (td[1], tb[1])]
+                           for ta, tb, tc, td in names], float)
+    name_ranges = np.asarray([[ta[2:], tb[2:], tc[2:], td[2:]] for ta, tb, tc, td in names], float)
+    name_axis = np.tile([1, 1, 0, 0], (len(names), 1))
     for fam_y, fam_x, (i, j) in ((a, b, pair) for a, b in (families, families[::-1])
                                  for pair in itertools.combinations(a, 2)):
-        src, dst, ends, axis, ranges = [], [], [], [], []
+        dst, ends = [], []
         for k, l in itertools.combinations(fam_x, 2):
             corners = [np.cross(a.eq, b.eq) for a in (i, j) for b in (k, l)]
             if any(abs(c[2]) < 1e-12 for c in corners):
@@ -387,21 +397,17 @@ def _hypotheses_two_two(families, court: Template, width: int, height: int, batc
             corners = [c[:2] / c[2] for c in corners]
             if any(not np.all(np.abs(c - (width / 2, height / 2)) < 4 * max(width, height)) for c in corners):
                 continue
-            seg = np.asarray([i.ends, j.ends, k.ends, l.ends])
-            for ta, tb in itertools.permutations(across, 2):
-                for tc, td in itertools.permutations(along, 2):
-                    # corners are ordered (i,k), (i,l), (j,k), (j,l)
-                    src.append([(tc[1], ta[1]), (td[1], ta[1]), (tc[1], tb[1]), (td[1], tb[1])])
-                    dst.append(corners)
-                    ends.append(seg)
-                    axis.append([1, 1, 0, 0])
-                    ranges.append([ta[2:], tb[2:], tc[2:], td[2:]])
-        if not src:
+            dst.append(corners)
+            ends.append(np.asarray([i.ends, j.ends, k.ends, l.ends]))
+        if not dst:
             continue
-        src, dst = np.asarray(src, float), np.asarray(dst, float)
+        fours = len(dst)
+        src = np.tile(name_src, (fours, 1, 1))
+        dst = np.repeat(np.asarray(dst, float), len(names), axis=0)
         h = _batch_homography(src / scale_src, dst / scale_dst)
         h = np.diag([scale_dst, scale_dst, 1.]) @ h @ np.diag([1 / scale_src, 1 / scale_src, 1.])
-        batch.add(h, np.asarray(ends), np.asarray(axis), np.asarray(ranges, float))
+        batch.add(h, np.repeat(np.asarray(ends), len(names), axis=0), np.tile(name_axis, (fours, 1)),
+                  np.tile(name_ranges, (fours, 1, 1)))
 
 
 def _hypotheses_two_one(families, court: Template, width: int, height: int, batch: _Batch,
@@ -420,29 +426,35 @@ def _hypotheses_two_one(families, court: Template, width: int, height: int, batc
             for single in fam_b[:singles]:
                 seg = np.asarray([pair[0].ends, pair[1].ends, single.ends])
                 for pair_lines, single_lines, swapped in ((along, across, False), (across, along, True)):
-                    h, templates = _two_one(pair, single, pair_lines, single_lines, focals, centre)
+                    h, ranges = _two_one(pair, single, pair_lines, single_lines, focals, centre)
                     if not len(h):
                         continue
                     if swapped:
                         h = h @ swap  # the pair was solved as constant-"x" lines in swapped court axes
                     n = len(h)
                     axis = np.tile([1, 1, 0] if swapped else [0, 0, 1], (n, 1))
-                    ranges = np.asarray([[a[2:], b[2:], c[2:]] for a, b, c in templates], float)
                     batch.add(h, np.broadcast_to(seg, (n,) + seg.shape).copy(), axis, ranges)
 
 
+@functools.lru_cache(maxsize=None)
+def _two_one_names(pair_lines, single_lines):
+    """Every way to name a pair and a single line: the template lines' positions and extents."""
+    combos = [(a, b, c) for a, b in itertools.permutations(pair_lines, 2) for c in single_lines]
+    return (np.array([a[1] for a, _, _ in combos]), np.array([b[1] for _, b, _ in combos]),
+            np.array([c[1] for _, _, c in combos]),
+            np.asarray([[a[2:], b[2:], c[2:]] for a, b, c in combos], float))
+
+
 def _two_one(pair, single, pair_lines, single_lines, focals, centre):
-    """Homographies for one pair (as lines of constant first court coordinate) and one single line."""
+    """Homographies for one pair (as lines of constant first court coordinate) and one single
+    line, and the extents (N, 3, 2) of the template lines each one names them as."""
     l1, l2, s = pair[0].eq, pair[1].eq, single.eq
     v_pair = np.cross(l1, l2)
     p1, p2 = np.cross(l1, s), np.cross(l2, s)
     d = v_pair[:2] - centre * v_pair[2]
     basis = np.column_stack([p1, p2])
-    combos = [(a, b, c) for a, b in itertools.permutations(pair_lines, 2) for c in single_lines]
-    x1 = np.array([a[1] for a, _, _ in combos])
-    x2 = np.array([b[1] for _, b, _ in combos])
-    y0 = np.array([c[1] for _, _, c in combos])
-    hs, templates = [], []
+    x1, x2, y0, extents = _two_one_names(tuple(pair_lines), tuple(single_lines))
+    hs = []
     for f in focals:
         polar = np.array([d[0], d[1], -d @ centre + f * f * v_pair[2]])
         v_s = np.cross(s, polar)
@@ -458,10 +470,11 @@ def _two_one(pair, single, pair_lines, single_lines, focals, centre):
             origin = -x2[:, None] * a * p1 - x1[:, None] * b * p2 - y0[:, None] * col2
             h = np.stack([np.broadcast_to(v_s, origin.shape), np.broadcast_to(col2, origin.shape), origin], axis=2)
             hs.append(h)
-            templates.extend(combos)
     if not hs:
-        return np.empty((0, 3, 3)), []
-    return np.concatenate(hs), templates
+        return np.empty((0, 3, 3)), np.empty((0, 3, 2))
+    # The same names for every focal length and sign, repeated as one array (a Python tuple
+    # per hypothesis before).
+    return np.concatenate(hs), np.tile(extents, (len(hs), 1, 1))
 
 
 def _batch_homography(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
@@ -624,9 +637,10 @@ def _refine(h: np.ndarray, points: np.ndarray, tangents: np.ndarray, ev: Evidenc
     hn = hn / hn[2, 2]
     pn = np.c_[points / s_court, np.ones(len(points))]
     lam = 1e-3
+    from_img, to_court = np.linalg.inv(to_img), np.linalg.inv(from_court)
 
     def fine(hn):
-        full = np.linalg.inv(to_img) @ hn @ np.linalg.inv(from_court)
+        full = from_img @ hn @ to_court
         return float(_score(full[None], points, tangents, ev, near=2.)[0])
 
     # The least-squares cost is not the fine score (a wrong nearest pixel can pull a line
@@ -634,7 +648,7 @@ def _refine(h: np.ndarray, points: np.ndarray, tangents: np.ndarray, ev: Evidenc
     best_score, best = fine(hn), hn
     for tau in schedule:
         for _ in range(iterations):
-            full = np.linalg.inv(to_img) @ hn @ np.linalg.inv(from_court)
+            full = from_img @ hn @ to_court
             _, keep, xi, yi, _ = _support(full[None], points, tangents, ev, tau, angle)
             keep, xi, yi = keep[0], xi[0], yi[0]
             if keep.sum() < 20:
@@ -675,7 +689,7 @@ def _refine(h: np.ndarray, points: np.ndarray, tangents: np.ndarray, ev: Evidenc
         score = fine(hn)
         if score > best_score:
             best_score, best = score, hn
-    out = np.linalg.inv(to_img) @ best @ np.linalg.inv(from_court)
+    out = from_img @ best @ to_court
     return out * np.sign(out[2, 2] if abs(out[2, 2]) > 1e-12 else 1.)
 
 

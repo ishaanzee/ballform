@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import pickle
+import queue
 import shutil
 import subprocess
 import tempfile
@@ -71,6 +72,10 @@ SKELETON = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23),
 
 
 SCORING_INPUTS = "scoring_inputs.pkl.gz"
+# Progress reported once the frame loop is over. Nothing after it runs a model (court following,
+# scoring, the review video), so `ballform-eval --rerun --overlap` starts the next clip's frame
+# loop here.
+FRAME_LOOP_DONE = .88
 # Form mode measures one shooter, but a gym has other people in view: a rebounder under the
 # basket, players on the next court. The pose model reads one person, the first it finds, so
 # it is shown only the part of the frame around the shooter: the tallest player the
@@ -505,6 +510,118 @@ def _render_review_video(source: Path, destination: Path, stride: int, shots: li
     raise AssertionError("unreachable")
 
 
+# Frames decoded ahead of the review drawing and waiting behind it for the encoder (6 MB each at 1080p).
+REVIEW_FRAMES_IN_FLIGHT = 4
+_END = object()
+
+
+class _Ahead:
+    """Run a generator on its own thread, at most ``depth`` items ahead of the loop reading it."""
+
+    def __init__(self, items, depth: int, name: str):
+        self.queue: queue.Queue = queue.Queue(depth)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(items,), name=name, daemon=True)
+        self.thread.start()
+
+    def _run(self, items) -> None:
+        try:
+            for item in items:
+                if not self._put((item, None)):
+                    return
+            self._put((_END, None))
+        except BaseException as exc:  # noqa: BLE001 - raised again in the reading thread
+            self._put((_END, exc))
+
+    def _put(self, entry) -> bool:
+        while not self.stopped.is_set():
+            try:
+                self.queue.put(entry, timeout=.1)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def __iter__(self):
+        while True:
+            item, error = self.queue.get()
+            if error is not None:
+                raise error
+            if item is _END:
+                return
+            yield item
+
+    def close(self) -> None:
+        self.stopped.set()
+        self.thread.join()
+
+
+class _Behind:
+    """Hand items to ``consume`` on its own thread, in order, at most ``depth`` items behind.
+
+    An error in ``consume`` is raised by the next ``put`` or by ``finish``, in the calling thread.
+    """
+
+    def __init__(self, consume, depth: int, name: str):
+        self.consume, self.error = consume, None
+        self.queue: queue.Queue = queue.Queue(depth)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        try:
+            while not self.stopped.is_set():
+                try:
+                    item = self.queue.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                if item is _END:
+                    return
+                self.consume(item)
+        except BaseException as exc:  # noqa: BLE001 - raised again in the calling thread
+            self.error = exc
+
+    def put(self, item) -> None:
+        while True:
+            if self.error is not None:
+                raise self.error
+            try:
+                self.queue.put(item, timeout=.1)
+                return
+            except queue.Full:
+                if not self.thread.is_alive() and self.error is None:
+                    raise RuntimeError("The review video writer stopped.") from None
+
+    def finish(self) -> None:
+        """Wait until everything put so far has been consumed."""
+        self.put(_END)
+        self.thread.join()
+        if self.error is not None:
+            raise self.error
+
+    def close(self) -> None:
+        self.stopped.set()
+        self.thread.join()
+
+
+def _review_frames(capture, stride: int, count: int):
+    """The first ``count`` analyzed frames of the source as (source frame, image); frames between
+    them are skipped without being converted."""
+    source_frame = -1
+    while count > 0:
+        if not capture.grab():
+            return
+        source_frame += 1
+        if source_frame % stride:
+            continue
+        ok, frame = capture.retrieve()
+        if not ok:
+            return
+        count -= 1
+        yield source_frame, frame
+
+
 def _draw_review_frames(source: Path, sink, stride: int, shots: list, player_frames: list[dict],
                         output_fps: float, source_fps: float, rim: RimInput, handedness: str,
                         label_players: bool, court_polygon, court_map) -> None:
@@ -513,10 +630,13 @@ def _draw_review_frames(source: Path, sink, stride: int, shots: list, player_fra
     capture = cv2.VideoCapture(str(source))
     if not capture.isOpened():
         raise ValueError("OpenCV could not decode this video. Try exporting it as H.264 MP4.")
+    # Decoding, drawing and the encoder's pipe each took about a third of this stage, and the
+    # first and last wait outside the interpreter lock, so each gets a thread: frames are decoded
+    # a few ahead of the drawing and written a few behind it, in the same order as before.
+    frames = _Ahead(_review_frames(capture, stride, len(player_frames)), REVIEW_FRAMES_IN_FLIGHT, "ballform-review-decode")
+    encoder = _Behind(sink.write, REVIEW_FRAMES_IN_FLIGHT, "ballform-review-encode")
     try:
-        for index, (source_frame, frame, _, _) in enumerate(_sampled_frames(capture, stride)):
-            if index >= len(player_frames):
-                break
+        for index, (source_frame, frame) in enumerate(frames):
             frame_data = player_frames[index]
             time_s = index / output_fps
             # Analysis-time annotations: every visible pose, the ball and the playing area.
@@ -545,8 +665,11 @@ def _draw_review_frames(source: Path, sink, stride: int, shots: list, player_fra
                     if shot.outcome in {"made", "likely made"} and shot.outcome_frame is not None:
                         _draw_make_animation(frame, frame_rim, time_s - shot.outcome_frame / source_fps,
                                              shot.outcome == "likely made")
-            sink.write(frame)
+            encoder.put(frame)
+        encoder.finish()
     finally:
+        frames.close()
+        encoder.close()
         capture.release()
 
 
@@ -1170,6 +1293,10 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             processed += 1
             if processed % 5 == 0:
                 report(min(.88, .08 + .78 * frame_no / max(1, total)), f"Analyzing frame {frame_no:,} of {total:,}")
+        # Read now: from here on another analysis may be using the shared models (FRAME_LOOP_DONE).
+        pose_fallback_calls = (getattr(game_pose_model, "fallback_calls", 0) - pose_fallback_calls_before
+                               if game_mode else None)
+        report(FRAME_LOOP_DONE, "Frames analyzed")
         if clip_calibration:
             waited = time.perf_counter()
             report(.88, "Calibrating the court from frames across the clip")
@@ -1257,8 +1384,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                    "pose_backend_requested": os.environ.get("BALLFORM_POSE_BACKEND", "auto") if game_mode else None,
                    "pose_backend_fallback": pose_fallback,
                    "side_crop_pose_units": getattr(court_vision.pose_model, "side_units", None) if court_vision else None,
-                   "pose_calls_on_torch_fallback": (getattr(court_vision.pose_model, "fallback_calls", 0)
-                                                    - pose_fallback_calls_before) if court_vision else None,
+                   "pose_calls_on_torch_fallback": pose_fallback_calls,
                    "frame_pipeline_depth": pipeline_depth,
                    "static_ball_filter": {"enabled": static_ball_filter,
                                           "forced_side_crop_frames": court_vision.forced_side_crop_frames,

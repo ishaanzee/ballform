@@ -154,6 +154,9 @@ $('#analyze').onclick = async () => {
   } catch(e){ showError(e.message); }
 };
 let pollTimer=null, reconnecting=null;
+// A finished analysis shows at the next poll: at 1 s that was half a second of waiting on average
+// for a result that was ready. A poll is a few milliseconds of the server's time.
+const POLL_MS=250;
 // The job runs on through network drops (phone locked, Safari backgrounded), so a failed poll is
 // retried for as long as the page is open: after 1 s, then 2, 4 ... up to 30 s, and at once
 // when the connection or the page comes back.
@@ -191,7 +194,7 @@ async function poll(id, misses=0){
     $('#meter').style.width=`${35+Math.max(0,state.progress)*65}%`;$('#progressText').textContent=state.message;
     if(state.status==='complete') return render(id,state.result);
     if(state.status==='failed'){localStorage.removeItem(jobKey);return showError(state.message);}
-    pollTimer=setTimeout(()=>poll(id),1000);
+    pollTimer=setTimeout(()=>poll(id),POLL_MS);
   }catch(e){localStorage.removeItem(jobKey);showError(e.message);}
 }
 function showError(message){ $('#progressText').classList.add('error');$('#progressText').textContent=message;$('#retry').classList.remove('hidden'); }
