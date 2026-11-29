@@ -901,10 +901,15 @@ def cmd_analyze(args) -> int:
         job = row["job_id"]
         if (runs / job / "result.json").exists():
             continue
+        if shutil.disk_usage(runs if runs.exists() else runs.parent).free < args.min_free_gb * 1e9:
+            print(f"under {args.min_free_gb:g} GB free: stopping", file=sys.stderr)
+            return 3
         try:
             result = EV.rerun(job, WEAK_DIR / "jobs", runs, None)
             if not (runs / job / "result.json").exists():
                 (runs / job / "result.json").write_text(json.dumps(result))
+            if not args.keep_review_video:  # 14 MB a clip, and nobody watches thousands of them
+                (runs / job / "annotated.mp4").unlink(missing_ok=True)
         except Exception as exc:
             (runs / job).mkdir(parents=True, exist_ok=True)
             (runs / job / "error.txt").write_text(f"{type(exc).__name__}: {exc}")
@@ -1231,6 +1236,8 @@ def main(argv: list[str] | None = None) -> int:
     a = sub.add_parser("analyze", help="run Ballform on weak clips (one process)")
     a.add_argument("--runs", type=Path, default=EVAL_DIR / "runs-weak")
     a.add_argument("--limit", type=int, default=0, help="stop after this many new clips")
+    a.add_argument("--keep-review-video", action="store_true", help="keep each run's annotated.mp4")
+    a.add_argument("--min-free-gb", type=float, default=10., help="stop when the disk has less free (default 10)")
     a.add_argument("--minutes", type=float, default=0.,
                    help="stop before a clip that would run past this many minutes (a turn under a shared GPU lock)")
     a.add_argument("--balanced", action="store_true",
