@@ -183,3 +183,43 @@ def test_person_boxes_cover_poses_and_detector_boxes():
     assert boxes[1:] == [(.1, .2, .2, .6), (.5, .5, .6, .9), (.7, .1, .8, .4)]
     x1, y1, x2, y2 = boxes[0]
     assert x1 == .4 and x2 == .42 and y1 < .4 and y2 > .8
+
+
+def _same_mappings(a, b):
+    assert a.keys() == b.keys()
+    for frame in a:
+        x, y = a[frame], b[frame]
+        assert (x.status, x.inliers, x.inlier_ratio, x.keyframe) == (y.status, y.inliers, y.inlier_ratio, y.keyframe)
+        assert (x.image_to_court is None) == (y.image_to_court is None)
+        assert x.image_to_court is None or np.array_equal(x.image_to_court, y.image_to_court)
+
+
+def test_reading_the_shot_once_gives_exactly_the_mappings_the_seeks_gave(pan_video, monkeypatch):
+    import app.camera_motion as camera_motion
+    seeking_runs = []
+    seeking = camera_motion._follow_seeking
+    monkeypatch.setattr(camera_motion, "_follow_seeking",
+                        lambda *args: seeking_runs.append(1) or seeking(*args))
+    anchor, frames = 14, list(range(0, 40, 2))  # every second frame, the anchor in the middle
+    boxes = {frame: [(.40, .30, .50, .70)] for frame in frames}
+
+    def follow(total=40, cuts=()):
+        return follow_court(pan_video, frames, anchor, np.linalg.inv(camera(anchor)), template("nba"), boxes,
+                            list(cuts), W, H, total)
+
+    once = follow()
+    assert not seeking_runs and all(once[f].reliable for f in frames)
+    cut_once = follow(cuts=[6, 30])  # a shot that starts and ends inside the video
+    monkeypatch.setattr(camera_motion, "STASH_MB", 0.)  # no room to keep the frames: seek, as long shots do
+    _same_mappings(once, follow())
+    _same_mappings(cut_once, follow(cuts=[6, 30]))
+    assert len(seeking_runs) == 2
+    # A frame count a few frames too long (here 43 for 40) still takes one pass, and frames past
+    # the end are lost either way; a video much shorter than it says is followed with seeks.
+    monkeypatch.setattr(camera_motion, "STASH_MB", 512.)
+    frames += [40, 42]
+    long_count, short = follow(total=43), follow(total=60)
+    assert len(seeking_runs) == 3 and long_count[38].reliable and long_count[42].status == "lost"
+    monkeypatch.setattr(camera_motion, "_follow_in_memory", lambda *args: None)
+    _same_mappings(long_count, follow(total=43))
+    _same_mappings(short, follow(total=60))

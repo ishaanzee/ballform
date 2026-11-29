@@ -20,8 +20,9 @@ import os
 import re
 import statistics
 import sys
+import threading
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -329,7 +330,8 @@ def _court_landmarks(job_id: str, settings: dict, court_landmarks: Path | None) 
     return (json.loads(court_landmarks.read_text()).get(job_id) or {}).get("court_landmarks")
 
 
-def rerun(job_id: str, jobs_dir: Path, runs_dir: Path, court_landmarks: Path | None = None) -> dict:
+def rerun(job_id: str, jobs_dir: Path, runs_dir: Path, court_landmarks: Path | None = None,
+          progress=None) -> dict:
     from app.analyzer import analyze_video
 
     # Keep the frame loop's measurements so --replay can rescore without inference.
@@ -343,11 +345,38 @@ def rerun(job_id: str, jobs_dir: Path, runs_dir: Path, court_landmarks: Path | N
     out = runs_dir / job_id
     out.mkdir(parents=True, exist_ok=True)
     rim = settings.get("rim")
-    return analyze_video(source, out, tuple(rim) if rim else None, mode=settings.get("mode", "form"),
+    return analyze_video(source, out, tuple(rim) if rim else None, progress, mode=settings.get("mode", "form"),
                          handedness=settings.get("handedness", "right"), camera=settings.get("camera", "courtside"),
                          court=settings.get("court"), rim_frame=settings.get("rim_frame"),
                          rim_time_s=settings.get("rim_time_s"), pose_model=settings.get("pose_model", "yolo26s-pose"),
-                         court_landmarks=_court_landmarks(job_id, settings, court_landmarks))
+                         court_landmarks=_court_landmarks(job_id, settings, court_landmarks),
+                         # BALLFORM_SPEED scores a speed setting on every clip; else the job's own.
+                         speed=os.environ.get("BALLFORM_SPEED") or settings.get("speed"))
+
+
+def _rerun_in_turn(job_id: str, jobs_dir: Path, runs_dir: Path, court_landmarks: Path | None,
+                   turn: threading.Semaphore) -> dict:
+    """Rerun one clip, holding ``turn`` while its models run and giving it up when its frame loop
+    is over, so the next clip's frame loop starts while this one follows the court, scores and
+    encodes its review video (none of which runs a model). Each clip is analyzed exactly as it is
+    alone; only the stage times in its report feel the other clip. On three dev clips, once each
+    way on a busy machine, that was 154 s against 161 s with identical outputs."""
+    from app.analyzer import FRAME_LOOP_DONE
+
+    turn.acquire()
+    holding = [True]
+
+    def progress(value: float, _message: str) -> None:
+        if value >= FRAME_LOOP_DONE and holding[0]:
+            holding[0] = False
+            turn.release()
+
+    try:
+        print(f"  analyzing {job_id} ...", file=sys.stderr)
+        return rerun(job_id, jobs_dir, runs_dir, court_landmarks, progress)
+    finally:
+        if holding[0]:
+            turn.release()
 
 
 def replay(job_id: str, jobs_dir: Path, runs_dir: Path, court_landmarks: Path | None = None) -> dict:
@@ -402,20 +431,28 @@ def _load(job_id: str, jobs_dir: Path, how: str, runs_dir: Path, court_landmarks
 
 
 def evaluate(labels: list[Label], jobs_dir: Path, tolerance_s: float, runs_dir: Path | None = None,
-             how: str = "saved", workers: int = 1, court_landmarks: Path | None = None) -> list[ClipResult]:
+             how: str = "saved", workers: int = 1, court_landmarks: Path | None = None,
+             overlap: bool = False) -> list[ClipResult]:
     """Match each labeled job's shots. ``how`` is "saved" (the job's result.json),
     "rerun" (full re-analysis into ``runs_dir``) or "replay" (rescore ``runs_dir``'s
     saved measurements). Rerun and replay calibrate the court from ``court_landmarks``
-    for jobs whose settings have no landmarks."""
+    for jobs whose settings have no landmarks. With ``overlap`` a rerun keeps one clip in its
+    frame loop while the clip before it finishes (``_rerun_in_turn``)."""
     by_job: dict[str, list[Label]] = {}
     for label in labels:
         by_job.setdefault(label.job_id, []).append(label)
     if workers > 1:
         for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "MKL_NUM_THREADS"):
             os.environ.setdefault(name, "1")  # read by the worker processes as they start
-    with ProcessPoolExecutor(workers, initializer=_one_thread) if workers > 1 else nullcontext() as pool:
+    overlapped = how == "rerun" and overlap and workers <= 1 and len(by_job) > 1
+    with (ThreadPoolExecutor(2, thread_name_prefix="ballform-rerun") if overlapped else
+          ProcessPoolExecutor(workers, initializer=_one_thread) if workers > 1 else nullcontext()) as pool:
         if pool is None:
             pending = {job_id: None for job_id in by_job}
+        elif overlapped:
+            turn = threading.Semaphore(1)
+            pending = {job_id: pool.submit(_rerun_in_turn, job_id, jobs_dir, runs_dir, court_landmarks, turn)
+                       for job_id in by_job}
         else:
             pending = {job_id: pool.submit(_load, job_id, jobs_dir, how, runs_dir, court_landmarks)
                        for job_id in by_job}
@@ -571,6 +608,10 @@ def main(argv: list[str] | None = None) -> int:
                              "seconds instead of minutes, valid while the frame loop (models, tracking) is unchanged")
     parser.add_argument("--runs", type=Path, default=EVAL_DIR / "runs",
                         help="where --rerun writes and --replay reads (default eval/runs)")
+    parser.add_argument("--overlap", action="store_true",
+                        help="with --rerun, start the next clip's frame loop while the last clip is scored and its "
+                             "review video encoded: the same results a little sooner (4%% on three clips), but each "
+                             "clip's recorded stage times then include the other clip's work")
     parser.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 2)),
                         help="parallel processes for --replay")
     parser.add_argument("--court-landmarks", type=Path, default=EVAL_DIR / "court_landmarks.json",
@@ -605,7 +646,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("choose --rerun or --replay")
     how = "rerun" if args.rerun else "replay" if args.replay else "saved"
     clips = evaluate(labels, args.jobs, args.tolerance, args.runs, how, args.workers if args.replay else 1,
-                     args.court_landmarks)
+                     args.court_landmarks, overlap=args.overlap)
     summary, rows = summarize(clips), shot_rows(clips)
     _print_summary(summary)
     if not args.summary_only:

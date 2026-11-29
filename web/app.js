@@ -13,6 +13,7 @@ function updateSettings() {
   const matching = $('#analysisMode').value === 'form_match';
   $('#handedness').disabled = game;
   $('#poseModel').disabled = !game;
+  $('#analysisSpeed').disabled = !game;
   $('#courtAutoField').classList.toggle('hidden', !game);
   $('#modeHelp').textContent = game ? 'For NBA broadcasts choose Moving broadcast + tracked rim; players are then told apart from referees and spectators automatically. Game analysis checks both shooting hands. Wide views take longer to process.' : matching ? 'Film one shooter’s free throws from the side opposite the shooting hand (from the left of a right-hander), level with the free-throw line, whole body in frame from before the ball comes up until the follow-through drops. Five or more in one clip gives a steadier match.' : 'Keep one shooter’s arm, ball, feet, and basket visible. Use a steady camera for a repeatable mechanics review.';
   $('#analyze').innerHTML = `${game ? 'Analyze game' : matching ? 'Match my form' : 'Analyze form'} <span>→</span>`;
@@ -134,6 +135,7 @@ $('#analyze').onclick = async () => {
   form.append('mode', $('#analysisMode').value); form.append('handedness', $('#handedness').value);
   form.append('camera', $('#cameraProfile').value);
   form.append('pose_model', $('#poseModel').value);
+  if($('#analysisSpeed').value) form.append('speed', $('#analysisSpeed').value);
   if(courtPoints.length && courtAllowed())form.append('court',JSON.stringify(courtPoints));
   window.courtCalibration?.append(form);
   const selectedModel = $('#poseModel').value;
@@ -154,6 +156,9 @@ $('#analyze').onclick = async () => {
   } catch(e){ showError(e.message); }
 };
 let pollTimer=null, reconnecting=null;
+// A finished analysis shows at the next poll: at 1 s that was half a second of waiting on average
+// for a result that was ready. A poll is a few milliseconds of the server's time.
+const POLL_MS=250;
 // The job runs on through network drops (phone locked, Safari backgrounded), so a failed poll is
 // retried for as long as the page is open: after 1 s, then 2, 4 ... up to 30 s, and at once
 // when the connection or the page comes back.
@@ -191,7 +196,7 @@ async function poll(id, misses=0){
     $('#meter').style.width=`${35+Math.max(0,state.progress)*65}%`;$('#progressText').textContent=state.message;
     if(state.status==='complete') return render(id,state.result);
     if(state.status==='failed'){localStorage.removeItem(jobKey);return showError(state.message);}
-    pollTimer=setTimeout(()=>poll(id),1000);
+    pollTimer=setTimeout(()=>poll(id),POLL_MS);
   }catch(e){localStorage.removeItem(jobKey);showError(e.message);}
 }
 function showError(message){ $('#progressText').classList.add('error');$('#progressText').textContent=message;$('#retry').classList.remove('hidden'); }

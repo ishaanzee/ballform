@@ -8,7 +8,7 @@ import pytest
 
 import app.vision as vision_module
 from app import reid
-from app.analyzer import _BackgroundWriter, _FrameFeed, _timed
+from app.analyzer import _FrameFeed, _ReadAhead, _timed
 from app.models import PoseFrame
 from app.tracking import BODY_NAMES, _visible, jersey_descriptor
 from app.vision import CourtVision, Person, merge_people, players_only, unposed_players
@@ -292,31 +292,86 @@ def test_waits_for_items_are_timed():
     assert seconds["frame_wait"] >= .03
 
 
-def test_background_writer_keeps_frame_order_and_raises_a_failed_write_in_the_caller():
-    class Sink:
-        def __init__(self, fail_at=None):
-            self.written, self.fail_at = [], fail_at
+def test_read_ahead_gives_the_captures_frames_in_order_and_its_error():
+    reader = _ReadAhead(_Capture(5), ahead=2)
+    frames = []
+    while True:
+        ok, frame = reader.read()
+        if not ok:
+            break
+        frames.append(int(frame[0, 0, 0]))
+    assert frames == [0, 1, 2, 3, 4] and reader.read() == (False, None)
+    reader.close()
+    broken = _ReadAhead(_Capture(10, fail_at=2))
+    assert broken.read()[0] and broken.read()[0]
+    with pytest.raises(RuntimeError, match="decoder broke"):
+        broken.read()
+    broken.close()
+    waiting = _ReadAhead(_Capture(100), ahead=2)
+    time.sleep(.05)
+    waiting.close()
+    assert not waiting._thread.is_alive() and waiting.capture.index <= 4
 
-        def write(self, frame):
-            if len(self.written) == self.fail_at:
-                raise BrokenPipeError("encoder died")
-            time.sleep(.001)
-            self.written.append(frame)
 
-    sink = Sink()
-    writer = _BackgroundWriter(sink, backlog=2)
-    for value in range(20):
-        writer.write(value)
-    writer.close()
-    assert sink.written == list(range(20))
+def test_a_speed_setting_chooses_the_same_frames_from_a_capture_read_ahead():
+    from app.analyzer import _sampled_frames
 
-    broken = _BackgroundWriter(Sink(fail_at=3), backlog=2)
-    with pytest.raises(BrokenPipeError):
-        for value in range(20):
-            broken.write(value)
-        broken.close()
-    broken.close()  # a second close has nothing left to raise
-    assert broken.sink.written == [0, 1, 2]
+    def run(capture):
+        seen, kept = [], []
+
+        def keep(frame_no, image):
+            # The choice depends on what has been processed so far, as speed.Pace's does.
+            seen.append((frame_no, len(kept)))
+            return frame_no % 3 == 0 or len(kept) % 2 == 1
+
+        for frame_no, image, _, _ in _sampled_frames(capture, 1, keep=keep):
+            kept.append(frame_no)
+        return seen, kept
+
+    reader = _ReadAhead(_Capture(40))
+    try:
+        assert run(reader) == run(_Capture(40))
+    finally:
+        reader.close()
+
+
+def test_calibration_waits_for_every_fit_unless_early_stop_is_asked_for(monkeypatch):
+    from app import court_detect
+
+    class Fit:
+        def __init__(self, ready_at, proposal):
+            self.ready_at, self.proposal = ready_at, proposal
+
+        def ready(self):
+            return time.perf_counter() >= self.ready_at
+
+        def get(self):
+            return self.proposal
+
+    def pick(proposals, width, height, standard="nba"):
+        return {"court_landmarks": {"points": [], "frame": proposals[-1]["frame"]},
+                "check": {"frames_agreeing": len(proposals), "frames_proposed": len(proposals)}}
+
+    monkeypatch.setattr(court_detect, "pick_calibration", pick)
+
+    def clip():
+        calibration = object.__new__(court_detect.ClipCalibration)
+        now = time.perf_counter()
+        calibration.standard, calibration.started, calibration.size = "nba", now, (640, 360)
+        calibration.frames, calibration.error, calibration.reader, calibration.pool = [0, 30, 60], None, None, None
+        calibration.stopped = threading.Event()
+        calibration.pending = {0: Fit(now, {"frame": 0}), 30: Fit(now, {"frame": 30}), 60: Fit(now + .4, {"frame": 60})}
+        return calibration
+
+    waited = clip().finish(wait_s=5)
+    assert waited["court_landmarks"]["frame"] == 60 and waited["check"]["frames_unfinished"] == 0
+    early = clip().finish(wait_s=5, early_stop=True)
+    assert early["court_landmarks"]["frame"] == 30 and early["check"]["frames_unfinished"] == 1
+    monkeypatch.setenv(court_detect.EARLY_STOP_ENV, "1")
+    assert clip().finish(wait_s=5)["check"]["frames_unfinished"] == 1
+    monkeypatch.delenv(court_detect.EARLY_STOP_ENV)
+    late = clip().finish(wait_s=.1)   # the wait is still bounded
+    assert late["check"]["frames_unfinished"] == 1
 
 
 def _reference_strip(lab, a, b, start, end, half):
@@ -455,3 +510,33 @@ def test_jersey_colour_equals_the_long_hand_grouping_and_reads_the_converted_fra
         assert [jersey_descriptor(image, pose, lab) for pose in poses] == reference
         seen += sum(value is not None for value in reference)
     assert seen > 40
+
+
+def test_started_frames_follow_the_speed_settings_pose_views(monkeypatch):
+    from app.speed import Speed
+
+    class BallDetector:
+        def detect(self, frame):
+            raise AssertionError("prefetched")
+
+    monkeypatch.setattr(vision_module, "BasketballDetector", BallDetector)
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    objects = [(4, .9, (.1, .3, .2, .7)), (1, .9, (.5, .5, .52, .52))]
+
+    def passes(views):
+        pose = _RecordingPose()
+        vision = CourtVision(pose, BallDetector(), "mps", "moving", speed=Speed(pose_views=views))
+        try:
+            job = vision.start(frame, 0, 0., prefetched_objects=objects)
+            vision.finish(job)
+        finally:
+            vision.close()
+        return sorted((call[1], call[2], call[3]) for call in pose.calls)
+
+    assert passes("all") == [(960, False, "ballform-pose-side"), (960, True, "ballform-pose-gpu"),
+                             (1280, False, "ballform-pose-full")]
+    assert passes("full") == [(1280, False, "ballform-pose-full")]
+    # Two side crops: the first on the Neural Engine, the last on the GPU, as _pose_passes places them.
+    assert passes("sides") == [(960, False, "ballform-pose-side"), (960, True, "ballform-pose-gpu")]
+    # "auto": the full view first, then the one side crop holding the player it gave no pose.
+    assert passes("auto") == [(960, False, "ballform-pose-side"), (1280, False, "ballform-pose-full")]

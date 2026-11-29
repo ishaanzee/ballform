@@ -13,6 +13,7 @@ a camera that is not.
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Sequence
 
 import numpy as np
@@ -56,11 +57,18 @@ def _angle(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
 def _smooth(values: np.ndarray, radius: int = 1) -> np.ndarray:
     """Running median over time; it removes single-frame pose jumps and keeps ramps. A wider
     window would flatten the set point, the sharpest turn of the elbow."""
-    out = np.full_like(values, np.nan)
-    for i in range(len(values)):
-        window = values[max(0, i - radius): i + radius + 1]
-        if np.isfinite(window).any():
-            out[i] = np.nanmedian(window, axis=0)
+    count = len(values)
+    if not count:
+        return np.full_like(values, np.nan)
+    # All windows at once: one median call per frame took 1-2 s on a 30 s clip.
+    padded = np.full((count + 2 * radius, *values.shape[1:]), np.nan, dtype=values.dtype)
+    padded[radius:radius + count] = values
+    windows = np.stack([padded[k:k + count] for k in range(2 * radius + 1)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)   # a coordinate missing from a whole window
+        out = np.nanmedian(windows, axis=0)
+    # A window with nothing finite in it (an infinity is not a position) stays empty.
+    out[~np.isfinite(windows).reshape(2 * radius + 1, count, -1).any(axis=(0, 2))] = np.nan
     return out
 
 

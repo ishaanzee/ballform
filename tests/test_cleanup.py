@@ -149,5 +149,8 @@ def test_server_cleans_only_with_a_policy_and_logs_a_failure(dirs, monkeypatch, 
         main._cleanup()
     assert names(jobs) == ["oldjob000001"] and "Job cleanup failed" in caplog.text
     monkeypatch.setenv(cleanup.MAX_AGE_ENV, "30")
+    with main.CLEANING:  # a scan already under way: this one leaves it to that one
+        main._cleanup()
+    assert names(jobs) == ["oldjob000001"]
     main._cleanup()
     assert names(jobs) == []

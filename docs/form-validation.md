@@ -110,6 +110,56 @@ Measured through the API on a shared machine (Apple silicon, load average 7–17
 
 The added time is the basketball detector on every frame: 205 ms per frame while the GPU was shared, against 28.5 ms measured on an idle one in [performance.md](performance.md), which would add about 26 s to a 30 s clip instead of the 55 s seen here. At the measured rate a 5-minute session takes about 26 minutes of analysis; the person's time to pick the hand, start the job, watch the review video and send the report is not included and was not measured.
 
+Since 2026-11-28 the detector no longer adds its time to the pose model's: it reads ahead on its own threads ([performance.md](performance.md), "form mode and the player match"). On an idle machine the 30 s form job measured 42.1 s before that change; the change was timed as before-and-after pairs on a shared machine, which was nearly idle for two of them:
+
+| | before | after |
+|---|---|---|
+| form mode, 03N_a, 30 s, machine nearly idle | 42.5 s | 26.4 s (29.6 s with one detector session) |
+| form mode, FSa_a, 30 s, machine nearly idle | 48.0 s | 29.2 s (32.2 s with one detector session) |
+| form mode, 8 s cuts of four clips, 13 pairs, CPU loaded | | 1.53x as fast (1.22 to 1.62) |
+| the same form job run a second time on the clip (detections reused), 9 pairs | | 2.8x as fast as before |
+| free-throw match, 8 s cuts, 4 pairs, CPU loaded | | 1.26x as fast (0.98 to 1.37) |
+
+## speed changes of 2026-11-28: checked against these clips
+
+The same 15 clips and labels, scored the same way, so everything here is in-sample too. The code before the speed work was run again first: it reproduces the tables above shot for shot (60 of 67 found, no false shot, release error 0.03 s median and 0.28 s worst, 55 within 0.1 s, 48 with arm angles, 42 with a launch angle, make/miss 12 right, 1 wrong, 27 not called), and each shot's release, outcome and angles are equal to the saved runs of the validation work.
+
+**The changes that are on by default change nothing.** Overlapping the detector with the pose model, decoding on a third thread, the faster running median and reading a clip's detections back for a second job leave the frame loop's measurements (ball, poses, rims, net flow on every frame) bit for bit the same, and so every shot, release time, outcome and angle. Checked by comparing those measurements between the code before and after: with the detector running live on the whole of 03N_a, FSa_a, U3A_a, qU4_b and on the first 8 s of 03N_a, FSa_a, U3A_a, qU4_b (overlap, two sessions and the reused second job), and with the detector's objects replayed from the old code's run on 15 of the 15 labeled clips (0v7_a, 4Zu_a, 4Zu_b, 73m_a, 73m_b, FSa_a, FSa_b, HAz_a, HAz_b, U3A_a, U3A_b, qU4_a, qU4_b, tqx_a, uuI_a). The detector itself gives the same objects from run to run and from either session (120 frames).
+
+**The player match** with the new code gives the table above: on the 6 rerun (U3A_a, U3A_b, 4Zu_a, qU4_a, qU4_b, FSa_a; HAz_a was not) the free throws found, their release times, the three closest players and their similarities are those of the table (U3A_a 9/9, Sengun 60 Brunson 36 Sabonis 23; U3A_b 7/7, Sengun 58 Brunson 36 Sabonis 22; qU4_a 3/3, Sengun 13 Sabonis 7 Brunson 6; qU4_b 4/4, Sengun 9 Sabonis 5 Brunson 4; FSa_a 5/5, Sabonis 62 Brunson 24 Sengun 24). The frame loop's measurements in match mode were compared directly on the first 8 s of FSa_a, HAz_a, U3A_a, qU4_b: identical.
+
+**Levers that trade accuracy**, each run on the clips with the detector's objects held fixed (they leave the detector itself alone) and compared with the unchanged code shot by shot:
+
+| lever | detector frames skipped | shots found (of those the unchanged code finds) | shots added | make/miss calls changed | release moved (shots; largest) | elbow angle at release moved (shots; 90th percentile; largest) | upper-arm elevation moved | launch angle moved |
+|---|---|---|---|---|---|---|---|---|
+| detector on every second frame while arms and ball are down (the option), 15 clips | 9% | 59 of 60 | 0 | 0 | 4 of 59; 0.04 s | 14 of 47; 2.7°; 11.9° | 14 of 47; 1.5°; 12.1° | 2 of 41; 0.0°; 1.7° |
+| the same, also while no ball is seen, 11 clips | 19% | 42 of 44 | 2 | 0 | 7 of 42; 0.05 s | 17 of 34; 11.7°; 48.7° | 17 of 34; 9.7°; 28.3° | 4 of 37; 0.0°; 1.7° |
+| detector on every second frame throughout, 11 clips | 50% | 42 of 44 | 1 | 5 | 28 of 42; 0.19 s | 33 of 33; 46.6°; 75.1° | 33 of 33; 18.8°; 39.6° | 28 of 34; 2.1°; 79.9° |
+| 15 analyzed frames a second (detector and pose), 15 clips | half of all frames | 58 of 60 | 5 (3 false) | 0 | 47 of 58; 0.16 s | 46 of 46; 29.2°; 53.1° | 46 of 46; 12.4°; 28.0° | 36 of 40; 2.0°; 55.3° |
+
+Only the first is in the code, as `BALLFORM_FORM_IDLE_STRIDE=2`, off by default. The idle rule has two constants (both arms and the ball below the shoulders, for half a second); they were set before these runs and left as set, but these are the clips the rule was first tried on, along with the two looser versions in the table.
+
+Why even the mildest one moves angles: the pose model is shown a crop around the shooter that is kept until the shooter leaves it, and it follows the person from frame to frame. When the detector skips a frame the crop can change one frame later than it did, and from then on every landmark sits a few pixels elsewhere (2 to 4 px at the median on a 720p clip, 15 px at the 95th percentile). The elbow opens about 13° a frame through the release, so a release that moves by one frame, or a wrist that moves by a few pixels, moves the elbow angle by degrees. The same sensitivity is why elbow angle at release is only good to about 10° in the first place.
+
+The idle option shot by shot, on all 15 clips: every shot not listed has the same release, outcome and angles as before; 1 shot was lost, none added and no make/miss call changed. Angles in degrees, at release unless named otherwise.
+
+- 4Zu_a, shot released at 12.01 s: release -0.01s
+- 4Zu_b, shot released at 4.83 s: elbow -1.8, upper arm +2.0, set-point elbow -7.6, follow-through extension +0.5
+- HAz_a, shot released at 4.20 s: elbow -2.2, upper arm -1.4, set-point elbow -0.6, follow-through extension -0.5
+- HAz_a, shot released at 15.65 s: elbow +1.3, upper arm +1.4, set-point elbow -3.4, follow-through extension -1.9
+- HAz_a, shot released at 24.69 s: release +0.03s, launch -1.0, elbow -10.1, upper arm -2.4, set-point elbow +6.1, follow-through extension +0.7
+- HAz_b, shot released at 5.77 s: elbow +1.8, upper arm +1.2, set-point elbow -5.4, follow-through extension +0.5
+- HAz_b, shot released at 13.55 s: elbow +0.6, upper arm -1.5, set-point elbow +3.8, follow-through extension +0.5
+- HAz_b, shot released at 21.12 s: elbow +4.5, upper arm +5.4, set-point elbow -2.3, follow-through extension +1.3
+- HAz_b, shot released at 28.46 s: release +0.04s, launch -1.7, elbow +11.9, upper arm +12.1, set-point elbow +0.1, follow-through extension -2.2
+- qU4_a, shot released at 22.39 s: elbow +1.4, upper arm +0.7, set-point elbow -1.6, follow-through extension -2.2
+- tqx_a, shot released at 20.03 s: elbow +8.0, upper arm +3.4, set-point elbow +2.4, follow-through extension -0.3
+- tqx_a, shot released at 27.86 s: elbow -2.2, upper arm -1.0, set-point elbow -1.2, follow-through extension -1.3
+- 73m_a, shot released at 23.50 s: elbow -9.2, upper arm +1.2, set-point elbow -9.2, follow-through extension +4.5
+- FSa_b, shot released at 19.66 s: elbow -0.2, upper arm +0.5, set-point elbow +0.6, follow-through extension -0.2
+- FSa_b, shot released at 24.89 s: release -0.02s, elbow +2.7, upper arm -0.5, set-point elbow +0.3, follow-through extension +1.0
+- 0v7_a, shot released at 26.19 s: not found with the option
+
 ## what was wrong, and what changed
 
 Each was found on these clips and is covered by a test.

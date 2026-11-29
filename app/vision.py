@@ -16,6 +16,7 @@ from app import pose as pose_settings
 from app.camera_motion import FLASH_RISE
 from app import native_crops
 from app.rim import rim_candidates
+from app.speed import Speed
 
 # COCO-17 -> the MediaPipe indices used by the existing drawing/scoring code.
 COCO_TO_MP = {0: 0, 5: 11, 6: 12, 7: 13, 8: 14, 9: 15, 10: 16,
@@ -171,9 +172,11 @@ def on_court(person: Person, court, width: int = 1, height: int = 1) -> bool:
 
 
 class CourtVision:
-    def __init__(self, pose_model, ball_model, device: str, profile: str, court=None):
+    def __init__(self, pose_model, ball_model, device: str, profile: str, court=None, speed: Speed | None = None):
         self.pose_model, self.ball_model = pose_model, ball_model
         self.device, self.profile, self.court = device, profile, court
+        # The levers that trade accuracy for time (app/speed.py); the default trades nothing.
+        self.speed = speed or Speed()
         # Every game profile uses the overlapping side crops: on a courtside camera the ball
         # near a far hoop is too small for the full view alone (fixed-camera eval, 2026-10-23:
         # the crops alone took courtside shots found from 6 to 10 of 18). Ball crops without the
@@ -182,7 +185,7 @@ class CourtVision:
         # Fixed cameras also look at source-resolution crops around a steady hoop and the
         # ball's predicted position (app/native_crops.py). A panning camera has neither a
         # steady hoop nor, at broadcast ball sizes, the need.
-        self.hoops = native_crops.HoopMemory() if profile in COURT_PROFILES else None
+        self.hoops = native_crops.HoopMemory() if profile in COURT_PROFILES and self.speed.native_crops else None
         self.native_crop_frames = 0
         self.native_crops = 0
         self.native_ball_selected_frames = 0
@@ -192,6 +195,10 @@ class CourtVision:
         self.ball_regions: list[tuple] = []
         self.ball_region_kinds: list[int] = []
         self.imgsz = 1280
+        # Analyzed frames in a row without a confident full-frame ball, and the pose passes
+        # the "auto" views added for players the full view missed.
+        self.ball_missing_run = 0
+        self.auto_side_pose_images = 0
         self.raw_people = 0
         self.timing_seconds = {"total": 0.0, "pose": 0.0, "ball": 0.0, "pose_wait": 0.0}
         self.pose_predict_calls = 0
@@ -254,7 +261,21 @@ class CourtVision:
         started = time.perf_counter()
         return self.pose_model.infer(crop, size, side=side), time.perf_counter() - started
 
-    def _pose_passes(self, crops, gpu_busy=False):
+    def _side_views_needed(self, full_pose, objects, side_regions, width, height):
+        """The side crops holding a detector player box the full view gave no pose ("auto" views)."""
+        people = [] if full_pose is None else [
+            Person((box[0] / width, box[1] / height, box[2] / width, box[3] / height), float(confidence), {})
+            for box, confidence, _ in zip(*full_pose)]
+        needed = []
+        for _, (x1, _, x2, _) in unposed_players(objects, people):
+            centre = (x1 + x2) / 2 * width
+            # The crop the player stands deepest inside, away from its cut edge.
+            region = max(side_regions, key=lambda r: min(centre - r[0], r[2] - centre))
+            if region not in needed:
+                needed.append(region)
+        return sorted(needed)
+
+    def _pose_passes(self, crops, gpu_busy=False, sizes=None):
         """Pose for the full view and any side crops, in region order.
 
         When the pose model has a second compute unit for side crops and that
@@ -263,7 +284,7 @@ class CourtVision:
         other crop. Both side crops on the GPU, or any on frames with side ball
         crops, made the GPU the bottleneck because the ball detector uses it too.
         """
-        sizes = [self.imgsz] + [960] * (len(crops) - 1)
+        sizes = sizes or [self.imgsz] + [960] * (len(crops) - 1)
         if (len(crops) > 1 and not gpu_busy and getattr(self.pose_model, "parallel_sides", False)
                 and self.pose_model.exported(crops[0], sizes[0])):
             if self._pose_executor is None:
@@ -290,7 +311,7 @@ class CourtVision:
             self._pose_workers[name] = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"ballform-pose-{name}")
         return self._pose_workers[name]
 
-    def _start_pose(self, crops, gpu_busy=False):
+    def _start_pose(self, crops, gpu_busy=False, sizes=None):
         """Begin the pose passes of one frame; the returned call waits for them and gives
         what _pose_passes does.
 
@@ -302,12 +323,13 @@ class CourtVision:
         Frames the exports do not fit (PyTorch pose) run in _pose_passes when the results are
         asked for, on the asking thread as before.
         """
-        sizes = [self.imgsz] + [960] * (len(crops) - 1)
+        sizes = sizes or [self.imgsz] + [960] * (len(crops) - 1)
         if not self._pose_exported(crops, sizes):
-            return lambda: self._pose_passes(crops, gpu_busy)
+            return lambda: self._pose_passes(crops, gpu_busy, sizes)
         on_gpu = len(crops) > 1 and not gpu_busy and getattr(self.pose_model, "parallel_sides", False)
-        futures = [self._pose_worker("full" if index == 0 else "side").submit(self._timed_pose, crop, size)
-                   for index, (crop, size) in enumerate(zip(crops[:-1] if on_gpu else crops, sizes))]
+        # One worker per export size, so a session is never asked for two passes at once.
+        futures = [self._pose_worker("full" if size == self.imgsz else "side").submit(self._timed_pose, crop, size)
+                   for crop, size in zip(crops[:-1] if on_gpu else crops, sizes)]
         if on_gpu:
             futures.append(self._pose_worker("gpu").submit(self._timed_pose, crops[-1], sizes[-1], True))
 
@@ -369,7 +391,10 @@ class CourtVision:
             native_plan = native_crops.plan(
                 width, height, self.hoops.steady(rims), seen_rims, ball_missing, previous_ball,
                 native_crops.predicted_ball(previous_ball, prior_ball, frame_no, time_s))
-        side_regions = list(regions(width, height, True))[1:] if self.tiled and ball_missing else []
+        self.ball_missing_run = self.ball_missing_run + 1 if ball_missing else 0
+        after = self.speed.side_ball_after
+        side_regions = (list(regions(width, height, True))[1:]
+                        if self.tiled and ball_missing and after and self.ball_missing_run >= after else [])
         side_ball_future = None
         if side_regions or native_plan:
             if self._ball_executor is None:
@@ -393,11 +418,18 @@ class CourtVision:
                 return found, kinds
             side_ball_future = self._ball_executor.submit(detect_crops)
             self.ball_crop_overlap_frames += bool(side_regions)
-        pose_regions = list(regions(width, height, self.tiled))
+        all_regions = list(regions(width, height, self.tiled))
+        views = self.speed.pose_views if len(all_regions) > 1 else "all"
+        if views == "auto" and basketball_objects is None:
+            views = "all"  # no detector boxes to say whom the full view missed
+        pose_regions = {"all": all_regions, "sides": all_regions[1:]}.get(views, all_regions[:1])
         crops = [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in pose_regions]
-        job.pose = self._start_pose(crops, gpu_busy=side_ball_future is not None)
-        job.pose_regions, job.crops, job.side_regions, job.side_ball_future = (
-            pose_regions, crops, side_regions, side_ball_future)
+        sizes = [self.imgsz if region == all_regions[0] else 960 for region in pose_regions]
+        gpu_busy = side_ball_future is not None
+        job.pose = self._start_pose(crops, gpu_busy, sizes)
+        job.frame, job.views, job.all_regions, job.gpu_busy = frame, views, all_regions, gpu_busy
+        job.pose_regions, job.crops, job.sizes, job.side_regions, job.side_ball_future = (
+            pose_regions, crops, sizes, side_regions, side_ball_future)
         job.ball_regions, job.region_kinds = ball_regions, region_kinds
         self.timing_seconds["total"] += time.perf_counter() - started
         return job
@@ -412,8 +444,10 @@ class CourtVision:
             self.raw_people = 0
             self.timing_seconds["total"] += time.perf_counter() - started
             return [], [], None
-        frame_no, time_s, previous_ball, prior_ball = job.frame_no, job.time_s, job.previous_ball, job.prior_ball
+        frame, frame_no, time_s = job.frame, job.frame_no, job.time_s
+        previous_ball, prior_ball = job.previous_ball, job.prior_ball
         width, height, basketball_objects = job.width, job.height, job.objects
+        views, all_regions, sizes = job.views, job.all_regions, job.sizes
         pose_regions, crops, side_regions, side_ball_future = (
             job.pose_regions, job.crops, job.side_regions, job.side_ball_future)
         ball_regions, region_kinds = job.ball_regions, job.region_kinds
@@ -424,10 +458,18 @@ class CourtVision:
         vouched = basketball_objects is not None and self.profile == "moving"
         wait_started = time.perf_counter()
         pose_results = job.pose()
+        if views == "auto":
+            extra = self._side_views_needed(pose_results[0], basketball_objects, all_regions[1:], width, height)
+            if extra:
+                pose_regions = pose_regions + extra
+                crops += [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in extra]
+                sizes += [960] * len(extra)
+                pose_results += self._start_pose(crops[1:], job.gpu_busy, sizes[1:])()
+                self.auto_side_pose_images += len(extra)
         self.timing_seconds["pose_wait"] += time.perf_counter() - wait_started
-        for index, (region, crop, pose_data) in enumerate(zip(pose_regions, crops, pose_results)):
+        for region, crop, size, pose_data in zip(pose_regions, crops, sizes, pose_results):
             x1, y1, x2, y2 = region
-            size = self.imgsz if index == 0 else 960
+            index = int(region != all_regions[0])  # 0 the full view, 1 a side crop
             if pose_data is not None:
                 for box, confidence, keypoints in zip(*pose_data):
                     if keypoints.shape != (17, 3):
