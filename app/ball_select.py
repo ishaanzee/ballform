@@ -191,18 +191,19 @@ class CandidateCourtVision(vision.CourtVision):
     def __init__(self, *args, static_filter: StaticBallFilter | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.static_filter = static_filter
-        # Last detect(): (x, y, confidence, radius, region) per candidate; region 0 is the full
+        # Last detect() or finish(): (x, y, confidence, radius, region) per candidate; region 0 is the full
         # frame, 1 and 2 the side crops, 3 and 4 a fixed camera's hoop and ball crops (native_crops).
         self.ball_candidates: list[tuple[float, float, float, float, int]] = []
         self.forced_side_crop_frames = 0
         self.static_choice_frames = 0
 
-    def detect(self, frame, frame_no, time_s, previous_ball=None, prior_ball=None,
-               prefetched_objects=None, rims=()):
-        """vision.CourtVision.detect; ``rims`` are extra hoop boxes (normalized xyxy) for the filter."""
+    def start(self, frame, frame_no, time_s, previous_ball=None, prior_ball=None,
+              prefetched_objects=None, rims=()):
+        """vision.CourtVision.start; ``rims`` are extra hoop boxes (normalized xyxy) for the filter."""
         if not isinstance(self.ball_model, vision.BasketballDetector):
-            self.ball_candidates = []
-            return super().detect(frame, frame_no, time_s, previous_ball, prior_ball, prefetched_objects)
+            job = super().start(frame, frame_no, time_s, previous_ball, prior_ball, prefetched_objects)
+            job.plain = True
+            return job
         height, width = frame.shape[:2]
         if prefetched_objects is not None:
             objects = prefetched_objects
@@ -227,8 +228,18 @@ class CandidateCourtVision(vision.CourtVision):
                 hidden = {ball_objects[i] for i in confident}
                 passed = [o for k, o in enumerate(objects) if k not in hidden]
                 self.forced_side_crop_frames += 1
-        poses, maps, ball = super().detect(frame, frame_no, time_s, previous_ball, prior_ball,
-                                           prefetched_objects=passed, rims=rims)
+        job = super().start(frame, frame_no, time_s, previous_ball, prior_ball,
+                            prefetched_objects=passed, rims=rims)
+        job.plain, job.all_objects, job.filter_hoops, job.no_choice = False, objects, hoops, skipped
+        return job
+
+    def finish(self, job):
+        poses, maps, ball = super().finish(job)
+        if job.plain:
+            self.ball_candidates = []
+            return poses, maps, ball
+        frame_no, time_s, width, height = job.frame_no, job.time_s, job.width, job.height
+        previous_ball, prior_ball, objects, hoops = job.previous_ball, job.prior_ball, job.all_objects, job.filter_hoops
         # The crops this frame ran, after the full frame with the balls hidden from the trigger.
         regions_objects = [(0, 0, width, height, objects), *self.ball_regions[1:]]
         kinds = [0, *self.ball_region_kinds[1:]]
@@ -238,7 +249,7 @@ class CandidateCourtVision(vision.CourtVision):
         if self.static_filter is None:
             return poses, maps, ball
         wrists = wrists_of(poses, width, height)
-        if not skipped:
+        if not job.no_choice:
             chosen = self.static_filter.choose(found, previous_ball, prior_ball, frame_no, time_s, wrists, hoops)
             if chosen != ball:
                 self.static_choice_frames += 1

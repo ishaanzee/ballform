@@ -337,9 +337,13 @@ def _scripted_analyzer(monkeypatch, shooting_frames):
     class Scripted(CandidateCourtVision):
         seen = []
 
-        def detect(self, frame, frame_no, time_s, previous_ball=None, prior_ball=None,
-                   prefetched_objects=None, rims=()):
+        # The frame loop starts a frame and collects it later (CourtVision.start / finish).
+        def start(self, frame, frame_no, time_s, previous_ball=None, prior_ball=None,
+                  prefetched_objects=None, rims=()):
             Scripted.seen.append(frame_no)
+            return frame_no
+
+        def finish(self, frame_no):
             self.events = [("jump_shot", .9, (.4, .4, .6, .8))] if frame_no in shooting_frames else []
             self.ball_candidates = []
             return [], [], None

@@ -879,6 +879,7 @@ CLIP_STEP_S = .5         # seconds between the frames tried, as in scripts/auto_
 CLIP_MAX_FRAMES = 10
 CLIP_WAIT_S = 30.        # seconds to wait for unfinished fits once the analysis frame loop is done
 CLIP_SOURCE = "auto, whole clip"
+EARLY_STOP_ENV = "BALLFORM_COURT_EARLY_STOP"   # "1": ClipCalibration.finish may stop before every fit is in
 
 
 def clip_frames(total: int, fps: float, stride: int = 1, step_s: float = CLIP_STEP_S,
@@ -965,8 +966,17 @@ class ClipCalibration:
         finally:
             capture.release()
 
-    def finish(self, wait_s: float = CLIP_WAIT_S) -> dict:
-        """pick_calibration's result, with source CLIP_SOURCE, plus timing and unfinished fits in "check"."""
+    def finish(self, wait_s: float = CLIP_WAIT_S, early_stop: bool | None = None) -> dict:
+        """pick_calibration's result, with source CLIP_SOURCE, plus timing and unfinished fits in "check".
+
+        Every sampled frame's fit is waited for (up to ``wait_s``), so the frame kept does not
+        depend on how long the analysis frame loop took. ``early_stop`` (BALLFORM_COURT_EARLY_STOP=1)
+        stops waiting as soon as the fits still running could not overturn the acceptance: that
+        saves the wait when the frame loop ends before the fits do, and then a faster or slower
+        loop can keep a different frame (measured in docs/performance.md).
+        """
+        if early_stop is None:
+            early_stop = os.environ.get(EARLY_STOP_ENV) == "1"
         deadline = time.perf_counter() + wait_s
         done: dict[int, dict | None] = {}
         while True:
@@ -981,10 +991,10 @@ class ClipCalibration:
             reading = self.reader is not None and self.reader.is_alive()
             if (not reading and len(done) == len(self.pending)) or time.perf_counter() >= deadline:
                 break
-            # Stop early once the frames still to come could not overturn the acceptance,
+            # Early stop: once the frames still to come could not overturn the acceptance,
             # even if none of them agreed.
-            if proposals and "court_landmarks" in (picked := pick_calibration(proposals, *self.size,
-                                                                               standard=self.standard)):
+            if early_stop and proposals and "court_landmarks" in (
+                    picked := pick_calibration(proposals, *self.size, standard=self.standard)):
                 remaining = len(self.frames) - len(done)
                 if picked["check"]["frames_agreeing"] >= MIN_SHARE * (picked["check"]["frames_proposed"] + remaining):
                     break

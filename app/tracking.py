@@ -32,8 +32,12 @@ def body_geometry(pose: PoseFrame, aspect_ratio: float) -> tuple[tuple[float, fl
     return (hip, torso) if torso >= .008 else None
 
 
-def jersey_descriptor(frame: np.ndarray, pose: PoseFrame) -> tuple[float, float, float] | None:
-    """Return dominant jersey colour, reducing contamination from numbers and skin."""
+def jersey_descriptor(frame: np.ndarray, pose: PoseFrame, lab: np.ndarray | None = None
+                      ) -> tuple[float, float, float] | None:
+    """Return dominant jersey colour, reducing contamination from numbers and skin.
+
+    ``lab`` is the frame already converted to Lab, when the caller has it.
+    """
     points = [_visible(pose, name) for name in BODY_NAMES]
     if any(point is None for point in points):
         return None
@@ -51,21 +55,38 @@ def jersey_descriptor(frame: np.ndarray, pose: PoseFrame) -> tuple[float, float,
         return None
     mask = np.zeros((h, w), dtype=np.uint8)
     cv2.fillConvexPoly(mask, polygon - (x, y), 255)
-    lab = cv2.cvtColor(frame[y:y+h, x:x+w], cv2.COLOR_BGR2LAB)
-    pixels = lab[mask > 0]
+    # OpenCV converts each pixel on its own, so a crop of the converted frame is the converted crop.
+    crop = cv2.cvtColor(frame[y:y+h, x:x+w], cv2.COLOR_BGR2LAB) if lab is None else lab[y:y+h, x:x+w]
+    pixels = crop[mask > 0]
     if len(pixels) < 20:
         return None
     values = pixels[::max(1, len(pixels)//512)].astype(float)
-    centers = [values.mean(axis=0)]
-    for _ in range(2):
-        distances = np.min(np.linalg.norm(values[:, None] - np.asarray(centers), axis=2), axis=1)
-        centers.append(values[int(np.argmax(distances))])
-    centers = np.asarray(centers)
+    # Three colour groups: centres at the mean and, twice, the pixel farthest from the centres
+    # so far, then up to six rounds of nearest-centre grouping. Worked column by column: the
+    # (pixels x centres x channels) arrays this is written as elsewhere cost three times as
+    # much for the same numbers, and the centres are sums of whole 8-bit values, exact in any
+    # order.
+    columns = [np.ascontiguousarray(values[:, channel]) for channel in range(3)]
+
+    def distances(centre):
+        """np.linalg.norm(values - centre, axis=1), in its order of operations."""
+        a, b, c = (column - value for column, value in zip(columns, centre))
+        return np.sqrt((a * a + b * b) + c * c)
+
+    centers = np.empty((3, 3))
+    centers[0] = values.mean(axis=0)
+    nearest = distances(centers[0])
+    centers[1] = values[int(np.argmax(nearest))]
+    centers[2] = values[int(np.argmax(np.minimum(nearest, distances(centers[1]))))]
+    labels = None
     for _ in range(6):
-        labels = np.argmin(np.linalg.norm(values[:, None] - centers, axis=2), axis=1)
-        for k in range(3):
-            if np.any(labels == k):
-                centers[k] = values[labels == k].mean(axis=0)
+        previous = labels
+        labels = np.argmin(np.stack([distances(centre) for centre in centers], axis=1), axis=1)
+        if previous is not None and np.array_equal(previous, labels):
+            break  # settled: the same labels give the same centres, and those the same labels
+        sizes = np.bincount(labels, minlength=3)
+        sums = np.stack([np.bincount(labels, weights=column, minlength=3) for column in columns], axis=1)
+        centers[sizes > 0] = sums[sizes > 0] / sizes[sizes > 0, None]
     dominant = int(np.argmax(np.bincount(labels, minlength=3)))
     # Large jersey lettering often occupies the center of the torso. A substantial
     # saturated fabric cluster is more useful than its white/gold number.

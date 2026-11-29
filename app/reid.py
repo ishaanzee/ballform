@@ -45,45 +45,75 @@ HEAD_RADIUS = .12          # torso lengths around the nose
 LOOK_SIZE = 3 * (len(REGIONS) + 1)
 
 
-def _strip(lab: np.ndarray, a: np.ndarray, b: np.ndarray, start: float, end: float, half: float):
-    """Median Lab (0-1) over a 9 x 5 grid of pixels along a to b, or None if too short or off the picture."""
-    height, width = lab.shape[:2]
-    along = b - a
-    length = float(np.linalg.norm(along))
-    if length < 2:
-        return None
-    across = np.array([-along[1], along[0]]) / length
-    steps = np.linspace(start, end, 9)[:, None]
-    points = np.concatenate([a + steps * along + k * half * across for k in (-1, -.5, 0, .5, 1)])
-    xs, ys = np.rint(points[:, 0]).astype(int), np.rint(points[:, 1]).astype(int)
-    inside = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
-    if inside.sum() < 20:
-        return None
-    return np.median(lab[ys[inside], xs[inside]].astype(float), axis=0) / 255.
-
-
 def body_look(lab: np.ndarray, pose: PoseFrame) -> tuple[float | None, ...] | None:
     """Colour of each body region of a pose in one frame (OpenCV 8-bit Lab image), three
     values per region in REGIONS order and then the head; None where a region is not seen."""
+    return body_looks(lab, [pose])[0]
+
+
+_STEPS = {(start, end): np.linspace(start, end, 9) for _, _, start, end, _ in REGIONS.values()} | {(0, 1): np.linspace(0, 1, 9)}
+_ACROSS = np.array((-1, -.5, 0, .5, 1))
+
+
+def body_looks(lab: np.ndarray, poses: list[PoseFrame]) -> list[tuple[float | None, ...] | None]:
+    """body_look for every pose of a frame.
+
+    A region's colour is the median Lab value (0-1) over a 9 x 5 grid of pixels along its
+    limb: nine steps from the strip's start to its end, five across from one half width to
+    the other. It is None when the limb is under 2 px long or fewer than 20 of the 45 pixels
+    are in the picture. All strips of all poses are sampled in one pass: a frame of ten
+    players has about 150, and one at a time they were most of the frame loop's appearance
+    time. The pixels are whole 8-bit numbers, so the median is exact however it is found.
+    """
     height, width = lab.shape[:2]
-    at = {name: np.array([p[0] * width, p[1] * height]) for name, p in pose.landmarks.items()
-          if p[2] >= VISIBLE and all(math.isfinite(v) for v in p)}
-    if any(name not in at for name in ("left_shoulder", "right_shoulder", "left_hip", "right_hip")):
-        return None
-    torso = float(np.linalg.norm((at["left_shoulder"] + at["right_shoulder"]) / 2 - (at["left_hip"] + at["right_hip"]) / 2))
-    if torso < MIN_TORSO_PX:
-        return None
-    values: list[float | None] = []
-    for a, b, start, end, half in REGIONS.values():
-        colour = _strip(lab, at[a], at[b], start, end, half * torso) if a in at and b in at else None
-        values += [None] * 3 if colour is None else [round(float(v), 3) for v in colour]
-    nose = pose.landmarks.get("nose")
-    colour = None
-    if nose is not None and nose[2] >= .3:
-        centre, radius = np.array([nose[0] * width, nose[1] * height]), HEAD_RADIUS * torso
-        colour = _strip(lab, centre - [radius, 0], centre + [radius, 0], 0, 1, radius)
-    values += [None] * 3 if colour is None else [round(float(v), 3) for v in colour]
-    return tuple(values)
+    looks: list[list[float | None] | None] = [None] * len(poses)
+    starts, ends, steps, halves, owners = [], [], [], [], []
+    for index, pose in enumerate(poses):
+        at = {name: (p[0] * width, p[1] * height) for name, p in pose.landmarks.items()
+              if p[2] >= VISIBLE and all(math.isfinite(v) for v in p)}
+        if any(name not in at for name in ("left_shoulder", "right_shoulder", "left_hip", "right_hip")):
+            continue
+        ls, rs, lh, rh = (np.array(at[name]) for name in ("left_shoulder", "right_shoulder", "left_hip", "right_hip"))
+        torso = float(np.linalg.norm((ls + rs) / 2 - (lh + rh) / 2))
+        if torso < MIN_TORSO_PX:
+            continue
+        looks[index] = [None] * LOOK_SIZE
+        for slot, (a, b, start, end, half) in enumerate(REGIONS.values()):
+            if a in at and b in at:
+                starts.append(at[a]), ends.append(at[b]), steps.append(_STEPS[start, end])
+                halves.append(half * torso), owners.append((index, 3 * slot))
+        nose = pose.landmarks.get("nose")
+        if nose is not None and nose[2] >= .3:
+            x, y, radius = nose[0] * width, nose[1] * height, HEAD_RADIUS * torso
+            starts.append((x - radius, y - 0)), ends.append((x + radius, y + 0)), steps.append(_STEPS[0, 1])
+            halves.append(radius), owners.append((index, 3 * len(REGIONS)))
+    if starts:
+        a = np.array(starts, dtype=float)
+        along = np.array(ends, dtype=float) - a
+        length = np.sqrt(along[:, 0] * along[:, 0] + along[:, 1] * along[:, 1])
+        long_enough = np.flatnonzero(length >= 2)
+        a, along, length = a[long_enough], along[long_enough], length[long_enough]
+        across = np.stack([-along[:, 1], along[:, 0]], axis=1) / length[:, None]
+        offsets = _ACROSS[None, :] * np.array(halves)[long_enough, None]
+        # start + step * along + k * half width * across, for every strip, k and step.
+        points = ((a[:, None, :] + np.array(steps)[long_enough][:, :, None] * along[:, None, :])[:, None, :, :]
+                  + (offsets[:, :, None] * across[:, None, :])[:, :, None, :])
+        xs = np.rint(points[..., 0]).astype(int).reshape(len(a), 45)
+        ys = np.rint(points[..., 1]).astype(int).reshape(len(a), 45)
+        inside = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+        counts = inside.sum(axis=1)
+        values = lab[np.clip(ys, 0, height - 1), np.clip(xs, 0, width - 1)].astype(np.int16)
+        values[~inside] = 256  # sorts after every colour value
+        values.sort(axis=1)
+        rows = np.arange(len(a))
+        # The median of the samples inside the picture: the middle one, or the two middle ones' mean.
+        medians = (values[rows, np.maximum(counts - 1, 0) // 2].astype(float) + values[rows, counts // 2]) / 2
+        colours = medians / 255.
+        for row, strip in enumerate(long_enough):
+            if counts[row] >= 20:
+                index, slot = owners[strip]
+                looks[index][slot:slot + 3] = [round(float(v), 3) for v in colours[row]]
+    return [None if look is None else tuple(look) for look in looks]
 
 
 # Spread (1.4826 x the median absolute difference) between two sightings of the same player a
