@@ -60,6 +60,18 @@ YOLO_AUTOINSTALL=False uv run --with onnx --with onnxslim --with onnxconverter-c
 
 A plain `uv sync` removes the detector package again. Use `uv sync --inexact`, or rerun the install.
 
+### analysis speed
+
+Game analysis has three speed settings, chosen per clip on the page (Analysis speed), with the `speed` form field of `POST /api/jobs`, or for every job with `BALLFORM_SPEED`:
+
+| setting | what it does |
+|---|---|
+| `accurate` (default) | every frame at 30 fps, every view |
+| `balanced` | 30 fps while a shot is going up or reaching a rim, 15 fps the rest of the time |
+| `fast` | the same with 7.5 fps the rest of the time |
+
+The faster two find a few fewer shots, and apply to moving-camera footage only (a fixed camera runs in full under any setting). What each costs, and what every other speed lever was measured to cost, is in [docs/performance.md](docs/performance.md#speed-settings). The setting a job ran with is saved in its `settings.json` and reported as `analysis_speed` in the result.
+
 ### upload from an iPhone
 
 Install Tailscale on the Mac and the iPhone, sign into the same account, then:
@@ -72,7 +84,7 @@ Scan the QR code with the iPhone camera. The video still runs on the Mac; Tailsc
 
 ### jobs and disk space
 
-Clips are analyzed one at a time, in the order they were uploaded; a waiting clip shows how many are ahead of it. If the server is stopped mid-analysis, that clip is reported as interrupted and needs uploading again.
+Clips are analyzed one at a time, in the order they were uploaded; a waiting clip shows how many are ahead of it. The analysis runs in a process of its own, so the page, uploads and downloads stay responsive while it works. If the server is stopped mid-analysis, that clip is reported as interrupted and needs uploading again.
 
 Every upload, review video and report is kept in `data/jobs/` until you remove it. To see what a limit would remove, then remove it:
 
@@ -123,18 +135,22 @@ Camera movement changes apparent distances. Jerseys can look alike. Players over
 | `app/court_map.py` | top-down court map of each tracked player, from the saved floor trajectories |
 | `app/form_signature.py`, `form_match.py`, `form_db.json` | free-throw measurements from pose, player templates and matching |
 | `app/camera_tilt.py` | camera roll from upright edges in the scene, to level the free-throw measurements |
+| `app/form_loop.py` | form mode and the player match: detector, pose and decoding on separate threads, detections reused between jobs on one clip |
 | `scripts/formdb/build.py` | builds the player templates from broadcast free throws |
 | `app/tracking.py` | multi-player IDs and jersey descriptors |
 | `app/reid.py` | identities repaired after tracking: arm, leg and shoe colour, uniform changes, lost players found again |
 | `app/vision.py` | wide-view detection, crops, court filtering, cuts |
 | `app/native_crops.py` | fixed cameras: source-resolution detector crops around the hoop and the predicted ball |
 | `app/main.py` | local upload/job API and the one-at-a-time analysis queue |
+| `app/worker.py` | the analysis process: the server hands each job to it and stays free to answer |
+| `app/video.py` | reading chosen frames of a video without a seek for each |
 | `app/cleanup.py` | size/age cleanup of `data/jobs/` |
 
 ## tests
 
 ```bash
-uv run pytest -q
+uv run pytest -q                                   # about a minute
+uv run --with pytest-xdist pytest -q -n 6          # the same tests on six cores
 node --check web/app.js
 node --check web/court.js
 node --check web/court-map.js

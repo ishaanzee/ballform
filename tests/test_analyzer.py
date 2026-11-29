@@ -1,4 +1,5 @@
 import shutil
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -211,11 +212,12 @@ def test_whole_clip_calibration_is_fitted_or_explained():
     assert landmarks is None and calibration is None
 
 
-def _review_clip(tmp_path, frames=6):
+def _review_clip(tmp_path, frames=6, step=40):
+    """A clip whose frame n is filled with gray level step * n."""
     source = tmp_path / "clip.mp4"
     writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"mp4v"), 30, (64, 48))
     for index in range(frames):
-        writer.write(np.full((48, 64, 3), 40 * index, dtype=np.uint8))
+        writer.write(np.full((48, 64, 3), step * index, dtype=np.uint8))
     writer.release()
     return source
 
@@ -233,6 +235,66 @@ def _frame_count(path):
         count += 1
     capture.release()
     return count
+
+
+def test_review_frames_reach_the_encoder_in_order_and_only_the_analyzed_ones(tmp_path, monkeypatch):
+    written = []
+
+    class Sink:
+        def __init__(self, *_args):
+            pass
+
+        def write(self, frame):
+            written.append(int(frame[0, 0, 0]))
+
+        def close(self):
+            written.append("closed")
+
+        abort = close
+
+    monkeypatch.setattr(analyzer.shutil, "which", lambda name: None)
+    monkeypatch.setattr(analyzer, "_OpenCVSink", Sink)
+    source = _review_clip(tmp_path, frames=40, step=6)
+    assert _render(source, tmp_path / "annotated.mp4", stride=3, frames=12) == "mp4v"
+    # Source frames 0, 3, ... 33, drawn and written in order. The codec moves a gray level by a
+    # few steps, less than half the 18 between one analyzed frame and the next.
+    assert written[-1] == "closed" and len(written) == 13
+    assert all(abs(level - 18 * index) < 9 for index, level in enumerate(written[:-1])), written
+    # A video shorter than the analysis expected ends the review video there.
+    written.clear()
+    assert _render(source, tmp_path / "annotated.mp4", stride=3, frames=30) == "mp4v"
+    assert len(written) == 15
+
+
+def test_a_failure_while_drawing_or_encoding_reaches_the_caller(tmp_path, monkeypatch):
+    class Sink:
+        def __init__(self, *_args):
+            self.frames = 0
+
+        def write(self, _frame):
+            self.frames += 1
+            if self.frames == 2:
+                raise ValueError("encoder lost")
+
+        def close(self):
+            pass
+
+        abort = close
+
+    monkeypatch.setattr(analyzer.shutil, "which", lambda name: None)
+    monkeypatch.setattr(analyzer, "_OpenCVSink", Sink)
+    with pytest.raises(ValueError, match="encoder lost"):
+        _render(_review_clip(tmp_path, frames=30, step=8), tmp_path / "annotated.mp4", stride=1, frames=30)
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("ballform-review")]
+
+    def broken_frames(*_args):
+        yield 0, np.zeros((48, 64, 3), np.uint8)
+        raise OSError("decoder lost")
+
+    monkeypatch.setattr(analyzer, "_review_frames", broken_frames)
+    with pytest.raises(OSError, match="decoder lost"):
+        _render(_review_clip(tmp_path), tmp_path / "annotated.mp4")
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("ballform-review")]
 
 
 def test_review_video_falls_back_when_an_encoder_fails(tmp_path, monkeypatch):

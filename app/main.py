@@ -6,6 +6,7 @@ import math
 import os
 import queue
 import secrets
+import shutil
 import threading
 import uuid
 from contextlib import asynccontextmanager
@@ -16,14 +17,20 @@ import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from python_multipart import MultipartParser
+from python_multipart.exceptions import MultipartParseError
+from python_multipart.multipart import parse_options_header
 from starlette.concurrency import run_in_threadpool
 
-from app import cleanup, court_map
-from app.analyzer import ROOT, analyze_video, preload_game_models
+from app import cleanup, court_map, worker
 from app.client_report import build_client_report
 from app.court import STANDARDS, parse_landmarks
 from app.court_detect import propose as propose_court
+from app.speed import resolve as resolve_speed
 from app.vision import CAMERA_ERROR, CAMERAS, validate_court
+# The analyzer and its models run in a process of their own (app/worker.py), so this one does
+# not import PyTorch and its request threads never wait on a model.
+from app.worker import ROOT, analyze_video, preload_game_models
 
 
 def _preload() -> None:
@@ -44,6 +51,7 @@ async def lifespan(_app: FastAPI):
     threading.Thread(target=_cleanup, name="ballform-cleanup", daemon=True).start()
     yield
     STOPPING.set()
+    worker.stop()  # ends an analysis in progress; _run reports it as interrupted
 
 
 app = FastAPI(title="Ballform", version="0.1.0", lifespan=lifespan)
@@ -52,6 +60,7 @@ JOBS_DIR.mkdir(parents=True, exist_ok=True)
 STATE: dict[str, dict] = {}
 LOCK = threading.Lock()
 ANALYSIS_LOCK = threading.Lock()
+CLEANING = threading.Lock()  # one job-folder cleanup at a time
 # Analyses run one at a time, in submission order, on their own thread, so a queued job
 # never holds one of the request threads that answer status polls and downloads.
 JOB_QUEUE: queue.Queue = queue.Queue()
@@ -102,7 +111,8 @@ def _work() -> None:
             with LOCK:
                 RUNNING.clear()
             JOB_QUEUE.task_done()
-        _cleanup()
+        # On its own thread: the scan (about a second for 1,000 jobs) is not the next clip's wait.
+        threading.Thread(target=_cleanup, name="ballform-cleanup", daemon=True).start()
 
 
 def _cleanup() -> None:
@@ -111,9 +121,14 @@ def _cleanup() -> None:
         policy = cleanup.policy_from_env()
         if policy is None:
             return
-        with LOCK:
-            active = {*WAITING, *RUNNING}
-        report = cleanup.clean(JOBS_DIR, ROOT / "eval", policy, keep=active, delete=True)
+        if not CLEANING.acquire(blocking=False):
+            return  # a scan is under way; the one after the next analysis sees what this one would
+        try:
+            with LOCK:
+                active = {*WAITING, *RUNNING}
+            report = cleanup.clean(JOBS_DIR, ROOT / "eval", policy, keep=active, delete=True)
+        finally:
+            CLEANING.release()
         if report.removed:
             logging.getLogger("uvicorn.error").info(
                 "Job cleanup removed %d job(s), %.1f MB: %s", len(report.removed),
@@ -126,13 +141,14 @@ def _run(job_id: str, input_path: Path, rim: tuple[float, float, float, float] |
          mode: str = "form", handedness: str = "right", camera: str = "courtside", court=None,
          rim_frame: int | None = None, rim_time_s: float | None = None,
          pose_model: str = "yolo26s-pose", court_landmarks: dict | None = None,
-         auto_court: bool = False, court_standard: str = "nba") -> None:
+         auto_court: bool = False, court_standard: str = "nba", speed: str | None = None) -> None:
     try:
         # Kept so scripts/evaluate.py can rerun a labeled clip with the same options.
         settings_path = input_path.parent / "settings.json"
         settings = {"rim": rim, "mode": mode, "handedness": handedness, "camera": camera, "court": court,
                     "rim_frame": rim_frame, "rim_time_s": rim_time_s, "pose_model": pose_model,
-                    "court_landmarks": court_landmarks, "court_auto": auto_court, "court_standard": court_standard}
+                    "court_landmarks": court_landmarks, "court_auto": auto_court, "court_standard": court_standard,
+                    "speed": speed}
         settings_path.write_text(json.dumps(settings))
         _update(job_id, status="waiting", message="Waiting for the local analyzer")
         with ANALYSIS_LOCK:
@@ -150,7 +166,7 @@ def _run(job_id: str, input_path: Path, rim: tuple[float, float, float, float] |
                                    mode=mode, handedness=handedness, camera=camera, court=court,
                                    rim_frame=rim_frame, rim_time_s=rim_time_s, pose_model=pose_model,
                                    court_landmarks=court_landmarks, auto_court=auto_court,
-                                   court_standard=court_standard)
+                                   court_standard=court_standard, speed=speed)
         found = (result.get("court_auto_calibration") or {}).get("court_landmarks")
         if found:
             # Stored like landmarks sent from the page (source "auto, whole clip"), so a rerun reuses them.
@@ -191,13 +207,140 @@ def index() -> FileResponse:
     return FileResponse(ROOT / "web" / "index.html")
 
 
+OPTIONS = ("rim", "mode", "handedness", "camera", "court", "rim_frame", "rim_time_s", "pose_model",
+           "court_landmarks", "court_auto", "court_standard", "speed")
+MAX_OPTION_BYTES = 1024 * 1024
+NO_VIDEO = [{"type": "missing", "loc": ["body", "video"], "msg": "Field required", "input": None}]
+
+
+class _Upload:
+    """The multipart body of POST /api/jobs, read as it arrives.
+
+    The video goes straight into its job folder. Parsed by the framework it was written to a
+    temporary file through one thread hand-off per 64 KB, then copied to the job folder 1 MB at
+    a time: 2.6-3.2 s for a 189 MB clip sent from the same machine, against 0.6-0.8 s this way
+    (three runs of each in turn, on a busy machine).
+    """
+
+    def __init__(self) -> None:
+        self.options: dict[str, str] = {}
+        self.filename: str | None = None
+        self.directory: Path | None = None
+        self.path: Path | None = None
+        self.size = 0
+        self.too_large = False
+        self.error: str | None = None
+        self._target = None
+        self._field: str | None = None
+        self._text = bytearray()
+        self._header, self._value, self._disposition = b"", b"", b""
+
+    @classmethod
+    async def receive(cls, request: Request) -> "_Upload":
+        upload = cls()
+        content_type, parameters = parse_options_header(request.headers.get("content-type", ""))
+        if content_type != b"multipart/form-data" or not parameters.get(b"boundary"):
+            return upload  # no video in it: answered as the framework answers a missing field
+        parser = MultipartParser(parameters[b"boundary"], {
+            "on_part_begin": upload._part_begin, "on_header_field": upload._header_field,
+            "on_header_value": upload._header_value, "on_header_end": upload._header_end,
+            "on_headers_finished": upload._headers_finished, "on_part_data": upload._part_data,
+            "on_part_end": upload._part_end})
+        try:
+            async for chunk in request.stream():
+                parser.write(chunk)
+            parser.finalize()
+        except MultipartParseError:
+            upload.error = "There was an error parsing the body"
+        except BaseException:  # the client went away mid-upload
+            upload.discard()
+            raise
+        finally:
+            upload._close()
+        return upload
+
+    def _part_begin(self) -> None:
+        self._field, self._header, self._value, self._disposition = None, b"", b"", b""
+
+    def _header_field(self, data: bytes, start: int, end: int) -> None:
+        self._header += data[start:end]
+
+    def _header_value(self, data: bytes, start: int, end: int) -> None:
+        self._value += data[start:end]
+
+    def _header_end(self) -> None:
+        if self._header.lower() == b"content-disposition":
+            self._disposition = self._value
+        self._header, self._value = b"", b""
+
+    def _headers_finished(self) -> None:
+        _, parameters = parse_options_header(self._disposition)
+        name = parameters.get(b"name", b"").decode("utf-8", "replace")
+        if b"filename" in parameters:
+            if name == "video" and self.filename is None:
+                self.filename = parameters[b"filename"].decode("utf-8", "replace")
+                self.directory = JOBS_DIR / uuid.uuid4().hex[:12]
+                self.directory.mkdir()
+                self.path = self.directory / "upload.part"  # renamed once its options are checked
+                self._target = self.path.open("wb")
+        elif name in OPTIONS and name not in self.options:
+            self._field, self._text = name, bytearray()
+
+    def _part_data(self, data: bytes, start: int, end: int) -> None:
+        if self._target is not None:
+            self.size += end - start
+            if self.size > MAX_BYTES:  # the rest is read and dropped, so the answer still arrives
+                self.too_large = True
+                self._close()
+                self.path.unlink(missing_ok=True)
+            else:
+                self._target.write(memoryview(data)[start:end])
+        elif self._field is not None:
+            if len(self._text) + end - start > MAX_OPTION_BYTES:
+                self.error = f"The {self._field} option is too large."
+                self._field = None
+            else:
+                self._text += data[start:end]
+
+    def _part_end(self) -> None:
+        self._close()
+        if self._field is not None:
+            self.options[self._field] = self._text.decode("utf-8", "replace")
+        self._field = None
+
+    def _close(self) -> None:
+        if self._target is not None:
+            self._target.close()
+            self._target = None
+
+    def discard(self) -> None:
+        """Remove what was written: the upload was refused or cut off."""
+        self._close()
+        if self.directory is not None:
+            shutil.rmtree(self.directory, ignore_errors=True)
+
+
 @app.post("/api/jobs", status_code=202)
-async def create_job(video: UploadFile = File(...), rim: str | None = Form(None),
-                     mode: str = Form("form"), handedness: str = Form("right"),
-                     camera: str = Form("courtside"), court: str | None = Form(None),
-                     rim_frame: str | None = Form(None), rim_time_s: str | None = Form(None),
-                     pose_model: str = Form("yolo26s-pose"), court_landmarks: str | None = Form(None),
-                     court_auto: str | None = Form(None), court_standard: str = Form("nba")) -> dict:
+async def create_job(request: Request) -> dict:
+    """Queue an analysis of the uploaded ``video`` (multipart form; the options are OPTIONS)."""
+    upload = await _Upload.receive(request)
+    try:
+        if upload.error:
+            raise HTTPException(400, upload.error)
+        if upload.filename is None:
+            raise HTTPException(422, NO_VIDEO)
+        # An option sent empty is an option not sent, as the framework's form fields have it.
+        return _queue_upload(upload, **{name: value for name, value in upload.options.items() if value != ""})
+    except BaseException:
+        upload.discard()
+        raise
+
+
+def _queue_upload(upload: _Upload, rim: str | None = None, mode: str = "form", handedness: str = "right",
+                  camera: str = "courtside", court: str | None = None, rim_frame: str | None = None,
+                  rim_time_s: str | None = None, pose_model: str = "yolo26s-pose",
+                  court_landmarks: str | None = None, court_auto: str | None = None,
+                  court_standard: str = "nba", speed: str | None = None) -> dict:
     if mode not in {"form", "form_match", "one_on_one"}:
         raise HTTPException(422, "Mode must be form, form_match or one_on_one.")
     if handedness not in {"right", "left"}:
@@ -206,6 +349,11 @@ async def create_job(video: UploadFile = File(...), rim: str | None = Form(None)
         raise HTTPException(422, CAMERA_ERROR)
     if pose_model not in {"yolo26m-pose", "yolo26s-pose"}:
         raise HTTPException(422, "Pose model must be yolo26m-pose or yolo26s-pose.")
+    # The analysis speed of a game job (app/speed.py): the field, else BALLFORM_SPEED, else accurate.
+    try:
+        speed = resolve_speed(speed or None).name if mode == "one_on_one" else None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
     try:
         court_polygon = validate_court(json.loads(court)) if court else None
     except (ValueError, TypeError):
@@ -235,7 +383,7 @@ async def create_job(video: UploadFile = File(...), rim: str | None = Form(None)
     auto_court = auto_court and landmarks is None
     if court_standard not in STANDARDS:
         raise HTTPException(422, f"Court standard must be one of: {', '.join(STANDARDS)}.")
-    suffix = Path(video.filename or "").suffix.lower()
+    suffix = Path(upload.filename or "").suffix.lower()
     if suffix not in ALLOWED:
         raise HTTPException(415, f"Use one of: {', '.join(sorted(ALLOWED))}")
     rim_box = None
@@ -265,31 +413,23 @@ async def create_job(video: UploadFile = File(...), rim: str | None = Form(None)
                 raise ValueError
         except (TypeError, ValueError):
             raise HTTPException(422, "rim_time_s must be a non-negative video time.") from None
-    job_id = uuid.uuid4().hex[:12]
-    directory = JOBS_DIR / job_id
-    directory.mkdir()
-    input_path = directory / f"input{suffix}"
-    size = 0
-    with input_path.open("wb") as target:
-        while chunk := await video.read(1024 * 1024):
-            size += len(chunk)
-            if size > MAX_BYTES:
-                target.close()
-                input_path.unlink(missing_ok=True)
-                directory.rmdir()
-                raise HTTPException(413, "Video exceeds the 750 MB local upload limit.")
-            target.write(chunk)
+    if upload.too_large:
+        raise HTTPException(413, "Video exceeds the 750 MB local upload limit.")
+    job_id = upload.directory.name
+    input_path = upload.directory / f"input{suffix}"
+    upload.path.replace(input_path)
     _update(job_id, status="queued", progress=0.0, message="Queued",
             pose_model_requested=pose_model if mode == "one_on_one" else None)
     if anchor_frame is None and anchor_time is None:
         _submit(job_id, input_path, rim_box, mode, handedness, camera, court_polygon,
                 pose_model=pose_model, court_landmarks=landmarks, auto_court=auto_court,
-                court_standard=court_standard)
+                court_standard=court_standard, speed=speed)
     else:
         _submit(job_id, input_path, rim_box, mode, handedness, camera, court_polygon,
                 rim_frame=anchor_frame, rim_time_s=anchor_time, pose_model=pose_model,
-                court_landmarks=landmarks, auto_court=auto_court, court_standard=court_standard)
-    return {"job_id": job_id, "pose_model_requested": pose_model if mode == "one_on_one" else None}
+                court_landmarks=landmarks, auto_court=auto_court, court_standard=court_standard, speed=speed)
+    return {"job_id": job_id, "pose_model_requested": pose_model if mode == "one_on_one" else None,
+            "speed": speed}
 
 
 @app.post("/api/court/detect")

@@ -20,6 +20,11 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["httpx>=0.28,<1", "pytest>=8.3,<9"]
 
+# The same tools as a dependency group, which uv installs by default: `uv run pytest -q` then
+# works in a fresh checkout without `--extra dev` (which still works, for pip and older habits).
+[dependency-groups]
+dev = ["httpx>=0.28,<1", "pytest>=8.3,<9"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

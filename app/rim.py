@@ -14,9 +14,12 @@ import cv2
 import numpy as np
 
 from app.basketball import PLAYER_CLASSES, RIM_CLASS
+from app.video import read_frames
 
 RimBox = tuple[float, float, float, float]  # normalized x, y, w, h
 MIN_CONFIDENCE = .5
+# Frames held at once while a marked rim is tracked backward (_frames_backward): 41 at 1080p.
+BACKWARD_CHUNK_MB = 256
 # Hoops in view were boxed at 0.8-0.9 on the broadcast clips; a second hoop kept by time
 # on a camera that follows play needs that median confidence (track_detected_rims).
 HOOP_IN_VIEW_CONFIDENCE = .7
@@ -131,10 +134,8 @@ def track_marked_rim(input_path: Path, initial: tuple[float, float, float, float
         capture.release()
         return forward, True
     tracker.update(anchor)
-    for frame_no in range(anchor_frame - 1, -1, -1):
-        capture.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
-        ok, frame = capture.read()
-        if not ok:
+    for frame_no, frame in _frames_backward(capture, anchor_frame - 1, width, height):
+        if frame is None:
             lost = True
             break
         box = tracker.update(frame)
@@ -144,6 +145,30 @@ def track_marked_rim(input_path: Path, initial: tuple[float, float, float, float
         backward[frame_no] = box
     capture.release()
     return {**backward, **forward}, lost
+
+
+def _frames_backward(capture, last: int, width: int, height: int):
+    """Yield (frame number, image or None) from ``last`` down to 0.
+
+    A seek decodes from the keyframe before its target, so a seek per frame going backward
+    decoded each stretch between keyframes many times over. Frames are read in runs instead,
+    one seek and BACKWARD_CHUNK_MB of frames each, and handed out last first; they are the
+    frames the seeks gave.
+    """
+    chunk = max(1, int(BACKWARD_CHUNK_MB * 1e6 // max(1, width * height * 3)))
+    end = last
+    while end >= 0:
+        begin = max(0, end - chunk + 1)
+        capture.set(cv2.CAP_PROP_POS_FRAMES, begin)
+        frames = []
+        for _ in range(begin, end + 1):
+            ok, frame = capture.read()
+            if not ok:
+                break
+            frames.append(frame)
+        for frame_no in range(end, begin - 1, -1):
+            yield frame_no, frames[frame_no - begin] if frame_no - begin < len(frames) else None
+        end = begin - 1
 
 
 def rim_candidates(objects) -> list[tuple[float, tuple[float, float, float, float]]]:
@@ -422,10 +447,8 @@ def detect_fixed_rim(input_path: Path, detector, samples: int = 15) -> RimBox | 
         return None
     wanted = sorted({min(total - 1, round((i + .5) * total / samples)) for i in range(samples)})
     detections: dict[int, list] = {}
-    for frame_no in wanted:
-        capture.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
-        ok, frame = capture.read()
-        if ok:
+    for frame_no, frame in read_frames(capture, wanted):
+        if frame is not None:
             detections[frame_no] = rim_candidates(detector.detect(frame))
     capture.release()
     rims, _ = track_detected_rims(detections, [], step=max(1, total // samples),
@@ -473,11 +496,8 @@ def fixed_hoop_candidates(input_path: Path, detector, samples: int = 6
     total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     frames = []
     if capture.isOpened() and total > 0:
-        for index in range(samples):
-            capture.set(cv2.CAP_PROP_POS_FRAMES, min(total - 1, round((index + .5) * total / samples)))
-            ok, frame = capture.read()
-            if ok:
-                frames.append(frame)
+        wanted = [min(total - 1, round((index + .5) * total / samples)) for index in range(samples)]
+        frames = [frame for _, frame in read_frames(capture, wanted) if frame is not None]
     capture.release()
     stats["samples"] = len(frames)
     if not frames:

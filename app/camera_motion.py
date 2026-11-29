@@ -12,6 +12,7 @@ is skipped: the next frames are tracked from the last good one.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +41,10 @@ MAX_SKIPPED = 3
 # skipping them resumed chains that had already drifted off the court (d731, 1561).
 FLASH_RISE = 20.
 BACKWARD_CHUNK = 90
+# Working-resolution gray frames of one camera shot kept in memory to follow it without seeks
+# (_follow_in_memory): about 990 frames at 960x540, 33 s of footage analyzed at 30 fps.
+STASH_MB = 512.
+END_SLACK = 8  # frames a video may end before its frame count says and still be read in one pass
 LK = {"winSize": (21, 21), "maxLevel": 3,
       "criteria": (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, .01)}
 
@@ -276,18 +281,29 @@ def _gray(frame: np.ndarray, scale: float) -> np.ndarray:
     return cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale != 1 else gray
 
 
+def _static_sample_frames(start: int, end: int) -> list[int]:
+    """The frames of a camera shot the static graphics are looked for on."""
+    return [int(frame) for frame in np.linspace(start, end - 1, num=min(10, max(2, end - start)), dtype=int)]
+
+
 def _static_graphics(capture, start: int, end: int, scale: float) -> np.ndarray | None:
+    """`_static_mask` of the shot's sample frames, each read with a seek."""
+    samples = []
+    for frame in _static_sample_frames(start, end):
+        capture.set(cv2.CAP_PROP_POS_FRAMES, frame)
+        ok, image = capture.read()
+        if ok:
+            samples.append(_gray(image, scale))
+    return _static_mask(samples)
+
+
+def _static_mask(grays: list[np.ndarray]) -> np.ndarray | None:
     """Textured pixels that stay identical while the scene moves: score bugs, logos and watermarks.
 
     Only textured pixels matter (flat regions yield no features), and a moving
     scene blurs out of the mean image while a static graphic stays sharp.
     """
-    samples = []
-    for frame in np.linspace(start, end - 1, num=min(10, max(2, end - start)), dtype=int):
-        capture.set(cv2.CAP_PROP_POS_FRAMES, int(frame))
-        ok, image = capture.read()
-        if ok:
-            samples.append(_gray(image, scale).astype(np.float32))
+    samples = [gray.astype(np.float32) for gray in grays]
     if len(samples) < 4:
         return None
     stack = np.stack(samples)
@@ -323,51 +339,16 @@ def follow_court(input_path: Path, frames: list[int], anchor_frame: int, anchor_
         result.update({f: FrameMapping(f, None, "lost") for f in inside})
         return result
     try:
-        masker = _Masker(court, boxes, width, height, scale, _static_graphics(capture, start, end, scale))
-        capture.set(cv2.CAP_PROP_POS_FRAMES, anchor_frame)
-        ok, image = capture.read()
-        if not ok:
-            result.update({f: FrameMapping(f, None, "lost") for f in inside})
-            return result
-        anchor_gray = _gray(image, scale)
-        wanted_after = [f for f in inside if f > anchor_frame]
-        wanted_before = [f for f in inside if f < anchor_frame]
-
-        def forward():
-            wanted, position = set(wanted_after), anchor_frame + 1
-            last = max(wanted_after, default=anchor_frame)
-            while position <= last:
-                ok, image = capture.read()
-                if not ok:
-                    return
-                if position in wanted:
-                    yield position, _gray(image, scale)
-                position += 1
-
-        def backward():
-            wanted = sorted(wanted_before, reverse=True)
-            while wanted:
-                chunk_end = wanted[0]
-                chunk_start = max(start, chunk_end - BACKWARD_CHUNK + 1)
-                capture.set(cv2.CAP_PROP_POS_FRAMES, chunk_start)
-                grays = {}
-                for position in range(chunk_start, chunk_end + 1):
-                    ok, image = capture.read()
-                    if not ok:
-                        break
-                    if position in wanted:
-                        grays[position] = _gray(image, scale)
-                chunk = [f for f in wanted if f >= chunk_start]
-                for f in chunk:
-                    if f not in grays:
-                        return
-                    yield f, grays[f]
-                wanted = wanted[len(chunk):]
-
-        mappings = _follow(forward(), anchor_frame, anchor_gray, anchor_scaled, masker)
-        mappings.update(_follow(backward(), anchor_frame, anchor_gray, anchor_scaled, masker))
+        mappings = _follow_in_memory(capture, inside, anchor_frame, anchor_scaled, court, boxes, start, end,
+                                     width, height, scale)
+        if mappings is None:
+            mappings = _follow_seeking(capture, inside, anchor_frame, anchor_scaled, court, boxes, start, end,
+                                       width, height, scale)
     finally:
         capture.release()
+    if mappings is None:  # the marked frame could not be read
+        result.update({f: FrameMapping(f, None, "lost") for f in inside})
+        return result
     if anchor_frame in frames:
         mappings[anchor_frame] = FrameMapping(anchor_frame, anchor_scaled, "anchor", keyframe=anchor_frame)
     for f in inside:
@@ -376,6 +357,108 @@ def follow_court(input_path: Path, frames: list[int], anchor_frame: int, anchor_
             mapping.image_to_court = mapping.image_to_court @ to_scaled
         result[f] = mapping
     return result
+
+
+def _follow_in_memory(capture, inside: list[int], anchor_frame: int, anchor_scaled: np.ndarray, court: Template,
+                      boxes: dict[int, list], start: int, end: int, width: int, height: int,
+                      scale: float) -> dict[int, FrameMapping] | None:
+    """Follow the court from one pass over the camera shot, with both directions at once.
+
+    A seek makes the decoder start again from the previous keyframe: on the 7 s broadcast clips
+    the ten seeks for the static graphics, the one to the marked frame and one per 90 frames
+    going backward cost more than twice as long as reading every frame once (5.1 s against
+    2.2 s on one clip, measured together on a busy machine), and were half of this function's
+    time. So the shot is read once, in order, keeping the working-resolution gray of each frame
+    that is needed (half a megabyte at 960x540), and the forward and backward chains, which
+    share nothing but the marked frame, run on two threads (OpenCV releases the interpreter
+    lock). The frames, and so the mappings, are the ones the seeks gave.
+
+    Returns None, to be followed with seeks instead, when the grays would not fit in STASH_MB
+    or a frame cannot be read before the last few needed.
+    """
+    samples = _static_sample_frames(start, end)
+    needed = {*inside, anchor_frame, *samples}
+    size = (round(width * scale), round(height * scale))
+    if len(needed) * size[0] * size[1] > STASH_MB * 1e6:
+        return None
+    grays: dict[int, np.ndarray] = {}
+    if start:
+        capture.set(cv2.CAP_PROP_POS_FRAMES, start)
+    last = max(needed)
+    for position in range(start, last + 1):
+        ok = capture.grab()
+        if ok and position in needed:
+            ok, image = capture.retrieve()
+            if ok:
+                grays[position] = _gray(image, scale)
+        if not ok:
+            # A frame count a few frames too long is common: the video ends here. A seek cannot
+            # read past the end either, so those frames are left out as the seeks left them out.
+            if last - position >= END_SLACK or anchor_frame not in grays:
+                return None
+            break
+    masker = _Masker(court, boxes, width, height, scale,
+                     _static_mask([grays[frame] for frame in samples if frame in grays]))
+    anchor_gray = grays[anchor_frame]
+    after = [(f, grays[f]) for f in inside if f > anchor_frame and f in grays]
+    before = [(f, grays[f]) for f in reversed(inside) if f < anchor_frame]
+    with ThreadPoolExecutor(2, thread_name_prefix="ballform-court-follow") as pool:
+        chains = [pool.submit(_follow, sequence, anchor_frame, anchor_gray, anchor_scaled, masker)
+                  for sequence in (after, before)]
+        mappings = chains[0].result()
+        mappings.update(chains[1].result())
+    return mappings
+
+
+def _follow_seeking(capture, inside: list[int], anchor_frame: int, anchor_scaled: np.ndarray, court: Template,
+                    boxes: dict[int, list], start: int, end: int, width: int, height: int,
+                    scale: float) -> dict[int, FrameMapping] | None:
+    """Follow the court reading the video with seeks, a chunk at a time going backward: slower,
+    but it holds at most BACKWARD_CHUNK frames, so it is what long shots use. None when the
+    marked frame cannot be read."""
+    masker = _Masker(court, boxes, width, height, scale, _static_graphics(capture, start, end, scale))
+    capture.set(cv2.CAP_PROP_POS_FRAMES, anchor_frame)
+    ok, image = capture.read()
+    if not ok:
+        return None
+    anchor_gray = _gray(image, scale)
+    wanted_after = [f for f in inside if f > anchor_frame]
+    wanted_before = [f for f in inside if f < anchor_frame]
+
+    def forward():
+        wanted, position = set(wanted_after), anchor_frame + 1
+        last = max(wanted_after, default=anchor_frame)
+        while position <= last:
+            ok, image = capture.read()
+            if not ok:
+                return
+            if position in wanted:
+                yield position, _gray(image, scale)
+            position += 1
+
+    def backward():
+        wanted = sorted(wanted_before, reverse=True)
+        while wanted:
+            chunk_end = wanted[0]
+            chunk_start = max(start, chunk_end - BACKWARD_CHUNK + 1)
+            capture.set(cv2.CAP_PROP_POS_FRAMES, chunk_start)
+            grays = {}
+            for position in range(chunk_start, chunk_end + 1):
+                ok, image = capture.read()
+                if not ok:
+                    break
+                if position in wanted:
+                    grays[position] = _gray(image, scale)
+            chunk = [f for f in wanted if f >= chunk_start]
+            for f in chunk:
+                if f not in grays:
+                    return
+                yield f, grays[f]
+            wanted = wanted[len(chunk):]
+
+    mappings = _follow(forward(), anchor_frame, anchor_gray, anchor_scaled, masker)
+    mappings.update(_follow(backward(), anchor_frame, anchor_gray, anchor_scaled, masker))
+    return mappings
 
 
 def anchor_frame(landmarks: dict, fps: float, total: int) -> int:

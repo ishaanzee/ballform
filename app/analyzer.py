@@ -6,12 +6,14 @@ import hashlib
 import logging
 import os
 import pickle
+import queue
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.request
+from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -33,7 +35,7 @@ from app.scoring import RimInput, _rim_at, add_pose_reps, analyze_shots, bridge_
 from app.outcome_model import call_outcomes, clip_context, outcome_features as outcome_features_of
 from app.shot_verifier import kept_shots, shot_features
 from app.shots import find_attempts, hand_contacts, type_by_distance
-from app.reid import body_look, reidentify
+from app.reid import body_looks, reidentify
 from app.tracking import BallHandlerTracker, HandlerDecision, PoseTracker, jersey_descriptor, stitch_tracks
 from app.rim import (box_iou, detect_fixed_rim, fixed_hoop_candidates, rim_candidates, track_detected_rims,
                      track_marked_rim, xywh)
@@ -44,7 +46,9 @@ from app.camera_tilt import camera_tilt
 from app.ball_select import (CandidateCourtVision, StaticBallFilter, candidates_from as ball_candidates_from,
                              enabled as static_ball_filter_enabled, select as select_ball)
 from app.pose import EXPORT_SHAPES, CoreMLPose, TorchPose, export_path
+from app.speed import MEASURED_PROFILES, Pace, Speed, resolve as resolve_speed
 from app.form_match import match as match_players
+from app.form_loop import DetectionMemo, DetectorPool, IdleSchedule, form_frames
 from app.form_signature import shot_signatures
 from app.possession import decode_handlers
 from app.trajectory import floor_trajectories, measure, trajectories_json
@@ -72,6 +76,10 @@ SKELETON = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23),
 
 
 SCORING_INPUTS = "scoring_inputs.pkl.gz"
+# Progress reported once the frame loop is over. Nothing after it runs a model (court following,
+# scoring, the review video), so `ballform-eval --rerun --overlap` starts the next clip's frame
+# loop here.
+FRAME_LOOP_DONE = .88
 # Form mode measures one shooter, but a gym has other people in view: a rebounder under the
 # basket, players on the next court. The pose model reads one person, the first it finds, so
 # it is shown only the part of the frame around the shooter: the tallest player the
@@ -196,8 +204,27 @@ def _basketball_detector(role: str, loaded: list[str] | None = None,
 
 def _pipeline_request() -> str:
     request = os.environ.get("BALLFORM_FRAME_PIPELINE", "auto")
+    if request not in {"auto", "1", "2", "3"}:
+        raise ValueError("BALLFORM_FRAME_PIPELINE must be 'auto', '1', '2', or '3'.")
+    return request
+
+
+def _form_idle_stride() -> int:
+    """BALLFORM_FORM_IDLE_STRIDE: 1 (default) reads every frame with the detector; 2 reads every
+    second frame while the shooter's arms and the ball are down (form_loop.IdleSchedule), which
+    moves some measurements (docs/form-validation.md)."""
+    request = os.environ.get("BALLFORM_FORM_IDLE_STRIDE", "1")
+    if request not in {"1", "2"}:
+        raise ValueError("BALLFORM_FORM_IDLE_STRIDE must be '1' or '2'.")
+    return int(request)
+
+
+def _form_detectors() -> str:
+    """BALLFORM_FORM_DETECTORS: detector sessions form mode reads ahead with. 'auto' (default)
+    is two, or one with the idle schedule, whose results were measured with one."""
+    request = os.environ.get("BALLFORM_FORM_DETECTORS", "auto")
     if request not in {"auto", "1", "2"}:
-        raise ValueError("BALLFORM_FRAME_PIPELINE must be 'auto', '1', or '2'.")
+        raise ValueError("BALLFORM_FORM_DETECTORS must be 'auto', '1' or '2'.")
     return request
 
 
@@ -215,7 +242,7 @@ def preload_game_models(pose_model: str = "yolo26s-pose") -> list[str]:
     _, ball = _basketball_detector("ball", loaded)
     ball.detect(blank)
     request = _pipeline_request()
-    if request == "2" or (request == "auto" and ball.backend in {"coreml", "mlx"} and device == "mps"):
+    if request in {"2", "3"} or (request == "auto" and ball.backend in {"coreml", "mlx"} and device == "mps"):
         _, prefetch = _basketball_detector("prefetch", loaded, backend=ball.backend)
         prefetch.detect(blank)
     return loaded
@@ -509,6 +536,144 @@ def _render_review_video(source: Path, destination: Path, stride: int, shots: li
     raise AssertionError("unreachable")
 
 
+# Frames decoded ahead of the review drawing and waiting behind it for the encoder (6 MB each at 1080p).
+REVIEW_FRAMES_IN_FLIGHT = 4
+_END = object()
+
+
+class _Ahead:
+    """Run a generator on its own thread, at most ``depth`` items ahead of the loop reading it."""
+
+    def __init__(self, items, depth: int, name: str):
+        self.queue: queue.Queue = queue.Queue(depth)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(items,), name=name, daemon=True)
+        self.thread.start()
+
+    def _run(self, items) -> None:
+        try:
+            for item in items:
+                if not self._put((item, None)):
+                    return
+            self._put((_END, None))
+        except BaseException as exc:  # noqa: BLE001 - raised again in the reading thread
+            self._put((_END, exc))
+
+    def _put(self, entry) -> bool:
+        while not self.stopped.is_set():
+            try:
+                self.queue.put(entry, timeout=.1)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def __iter__(self):
+        while True:
+            item, error = self.queue.get()
+            if error is not None:
+                raise error
+            if item is _END:
+                return
+            yield item
+
+    def close(self) -> None:
+        self.stopped.set()
+        self.thread.join()
+
+
+class _Behind:
+    """Hand items to ``consume`` on its own thread, in order, at most ``depth`` items behind.
+
+    An error in ``consume`` is raised by the next ``put`` or by ``finish``, in the calling thread.
+    """
+
+    def __init__(self, consume, depth: int, name: str):
+        self.consume, self.error = consume, None
+        self.queue: queue.Queue = queue.Queue(depth)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        try:
+            while not self.stopped.is_set():
+                try:
+                    item = self.queue.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                if item is _END:
+                    return
+                self.consume(item)
+        except BaseException as exc:  # noqa: BLE001 - raised again in the calling thread
+            self.error = exc
+
+    def put(self, item) -> None:
+        while True:
+            if self.error is not None:
+                raise self.error
+            try:
+                self.queue.put(item, timeout=.1)
+                return
+            except queue.Full:
+                if not self.thread.is_alive() and self.error is None:
+                    raise RuntimeError("The review video writer stopped.") from None
+
+    def finish(self) -> None:
+        """Wait until everything put so far has been consumed."""
+        self.put(_END)
+        self.thread.join()
+        if self.error is not None:
+            raise self.error
+
+    def close(self) -> None:
+        self.stopped.set()
+        self.thread.join()
+
+
+class _WindowWalk:
+    """Where each next source frame is among the windows of long footage (app/windows.py), asked
+    in frame order: INSIDE one, to be SKIPPED before the next one, or PAST the last."""
+    INSIDE, SKIPPED, PAST = range(3)
+
+    def __init__(self, windows: list[tuple[int, int]] | None):
+        self.windows, self.index = windows, 0
+
+    def at(self, frame: int) -> int:
+        if self.windows is None:
+            return self.INSIDE
+        while self.index < len(self.windows) and frame >= self.windows[self.index][1]:
+            self.index += 1
+        if self.index == len(self.windows):
+            return self.PAST
+        return self.INSIDE if frame >= self.windows[self.index][0] else self.SKIPPED
+
+
+def _skip_frame(capture) -> bool:
+    """Move the decoder one frame on without converting it, where the reader can."""
+    grab = getattr(capture, "grab", None)
+    return grab() if grab is not None else capture.read()[0]
+
+
+def _review_frames(capture, stride: int, count: int, windows: list[tuple[int, int]] | None = None):
+    """The first ``count`` analyzed frames of the source as (source frame, image); frames between
+    them, and outside ``windows``, are skipped without being converted."""
+    source_frame = -1
+    walk = _WindowWalk(windows)
+    while count > 0:
+        where = walk.at(source_frame + 1)
+        if where == walk.PAST or not capture.grab():
+            return
+        source_frame += 1
+        if where == walk.SKIPPED or source_frame % stride:
+            continue
+        ok, frame = capture.retrieve()
+        if not ok:
+            return
+        count -= 1
+        yield source_frame, frame
+
+
 def _draw_review_frames(source: Path, sink, stride: int, shots: list, player_frames: list[dict],
                         output_fps: float, source_fps: float, rim: RimInput, handedness: str,
                         label_players: bool, court_polygon, court_map,
@@ -518,10 +683,14 @@ def _draw_review_frames(source: Path, sink, stride: int, shots: list, player_fra
     capture = cv2.VideoCapture(str(source))
     if not capture.isOpened():
         raise ValueError("OpenCV could not decode this video. Try exporting it as H.264 MP4.")
+    # Decoding, drawing and the encoder's pipe each took about a third of this stage, and the
+    # first and last wait outside the interpreter lock, so each gets a thread: frames are decoded
+    # a few ahead of the drawing and written a few behind it, in the same order as before.
+    frames = _Ahead(_review_frames(capture, stride, len(player_frames), windows), REVIEW_FRAMES_IN_FLIGHT,
+                    "ballform-review-decode")
+    encoder = _Behind(sink.write, REVIEW_FRAMES_IN_FLIGHT, "ballform-review-encode")
     try:
-        for index, (source_frame, frame, _, _) in enumerate(_sampled_frames(capture, stride, windows=windows)):
-            if index >= len(player_frames):
-                break
+        for index, (source_frame, frame) in enumerate(frames):
             frame_data = player_frames[index]
             # With windows the review video skips footage, so its clock is not the source's.
             time_s = index / output_fps if windows is None else source_frame / source_fps
@@ -553,8 +722,11 @@ def _draw_review_frames(source: Path, sink, stride: int, shots: list, player_fra
                                              shot.outcome == "likely made")
             if windows is not None:
                 _draw_source_time(frame, time_s)
-            sink.write(frame)
+            encoder.put(frame)
+        encoder.finish()
     finally:
+        frames.close()
+        encoder.close()
         capture.release()
 
 
@@ -607,34 +779,36 @@ def _draw(frame: np.ndarray, landmarks: dict[int, tuple[float, float, float]], b
 
 
 def _sampled_frames(capture, stride: int, detector=None, executor=None,
-                    prefetch_waits: dict[int, float] | None = None,
+                    prefetch_waits: dict[int, float] | None = None, keep: Callable[[int], bool] | None = None,
                     windows: list[tuple[int, int]] | None = None):
     """Yield source frames in order while detecting the next frame in the background.
 
+    ``keep`` chooses the frames instead of ``stride`` (speed.Pace.keep, given the frame number
+    and image). It is asked about a frame once the frame before the last one yielded has been
+    processed.
+
     With ``windows`` ([start, end) source frames, in order; app/windows.py) only frames inside
-    them are yielded: the frames between are skipped in the decoder without being converted.
+    them are read: the frames between are skipped in the decoder without being converted.
     """
     source_frame = -1
-    window = 0
+    walk = _WindowWalk(windows)
 
     def read_next():
-        nonlocal source_frame, window
+        nonlocal source_frame
         while True:
-            if windows is not None:
-                while window < len(windows) and source_frame + 1 >= windows[window][1]:
-                    window += 1
-                if window == len(windows):
+            where = walk.at(source_frame + 1)
+            if where == walk.PAST:
+                return None
+            if where == walk.SKIPPED:
+                if not _skip_frame(capture):
                     return None
-                if source_frame + 1 < windows[window][0]:
-                    if not capture.grab():
-                        return None
-                    source_frame += 1
-                    continue
+                source_frame += 1
+                continue
             ok, frame = capture.read()
             if not ok:
                 return None
             source_frame += 1
-            if source_frame % stride == 0:
+            if keep(source_frame, frame) if keep else source_frame % stride == 0:
                 return source_frame, frame
 
     def detect_timed(frame):
@@ -657,6 +831,156 @@ def _sampled_frames(capture, stride: int, detector=None, executor=None,
             prefetch_waits[current[0]] = time.perf_counter() - wait_started
         yield (*current, objects, seconds)
         current, current_future = following, following_future
+
+
+class _ReadAhead:
+    """A capture read on its own thread, ``ahead`` frames before they are asked for; read()
+    gives what the capture's read() would, in order. A decoding error is raised from read()."""
+
+    def __init__(self, capture, ahead: int = 4):
+        self.capture = capture
+        self._queue: queue.Queue = queue.Queue(maxsize=ahead)
+        self._stop = threading.Event()
+        self._ended = False
+        self._thread = threading.Thread(target=self._run, name="ballform-decode", daemon=True)
+        self._thread.start()
+
+    def _put(self, item) -> None:
+        while not self._stop.is_set():
+            try:
+                return self._queue.put(item, timeout=.05)
+            except queue.Full:
+                continue
+
+    def _run(self) -> None:
+        try:
+            while not self._stop.is_set():
+                ok, frame = self.capture.read()
+                self._put((ok, frame))
+                if not ok:
+                    return
+        except BaseException as exc:  # noqa: BLE001 - handed to the thread reading
+            self._put(exc)
+
+    def read(self):
+        if self._ended:
+            return False, None
+        item = self._queue.get()
+        if isinstance(item, BaseException):
+            self._ended = True
+            raise item
+        self._ended = not item[0]
+        return item
+
+    def close(self) -> None:
+        """Stop decoding; call before releasing the capture."""
+        self._stop.set()
+        while self._thread.is_alive():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            self._thread.join(.01)
+
+
+class _FrameFeed:
+    """Sampled frames decoded on their own thread, ``ahead`` frames before they are asked for.
+
+    Iterating gives (source frame, image, detector objects, detector seconds, gray, Lab), in
+    source order, as _sampled_frames does with the two conversions the frame loop needs
+    added (None when not asked for). The reader thread decodes, converts and hands each
+    frame to the detector's worker, so none of that waits for the frame loop and the frame
+    loop does not wait for it. A reader error is raised from the iteration.
+    """
+
+    def __init__(self, capture, stride: int, detector=None, executor=None,
+                 prefetch_waits: dict[int, float] | None = None, gray: bool = False, lab: bool = False,
+                 ahead: int = 2, windows: list[tuple[int, int]] | None = None):
+        self.capture, self.stride, self.detector, self.executor = capture, stride, detector, executor
+        self.windows = windows
+        self.prefetch_waits, self.gray, self.lab = prefetch_waits, gray, lab
+        self._queue: queue.Queue = queue.Queue(maxsize=ahead)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._read, name="ballform-frames", daemon=True)
+        self._thread.start()
+
+    def _detect_timed(self, frame):
+        started = time.perf_counter()
+        return self.detector.detect(frame), time.perf_counter() - started
+
+    def _put(self, item) -> None:
+        while not self._stop.is_set():
+            try:
+                return self._queue.put(item, timeout=.05)
+            except queue.Full:
+                continue
+
+    def _read(self) -> None:
+        try:
+            source_frame = -1
+            walk = _WindowWalk(self.windows)
+            while not self._stop.is_set():
+                where = walk.at(source_frame + 1)
+                if where == walk.PAST:
+                    break
+                if where == walk.SKIPPED:
+                    if not _skip_frame(self.capture):
+                        break
+                    source_frame += 1
+                    continue
+                ok, frame = self.capture.read()
+                if not ok:
+                    break
+                source_frame += 1
+                if source_frame % self.stride:
+                    continue
+                future = self.executor.submit(self._detect_timed, frame) if self.detector is not None else None
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if self.gray else None
+                lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB) if self.lab else None
+                self._put((source_frame, frame, future, gray, lab))
+            self._put(None)
+        except BaseException as exc:  # noqa: BLE001 - handed to the thread iterating
+            self._put(exc)
+
+    def __iter__(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            source_frame, frame, future, gray, lab = item
+            objects, seconds = None, 0.0
+            if future is not None:
+                wait_started = time.perf_counter()
+                objects, seconds = future.result()
+                if self.prefetch_waits is not None:
+                    self.prefetch_waits[source_frame] = time.perf_counter() - wait_started
+            yield source_frame, frame, objects, seconds, gray, lab
+
+    def close(self) -> None:
+        """Stop the reader; call before releasing the capture or shutting the executor down."""
+        self._stop.set()
+        while self._thread.is_alive():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            self._thread.join(.01)
+
+
+def _timed(items, seconds: dict, key: str):
+    """Yield from ``items``, adding the time spent waiting for each to ``seconds[key]``."""
+    items = iter(items)
+    while True:
+        started = time.perf_counter()
+        try:
+            item = next(items)
+        except StopIteration:
+            return
+        finally:
+            seconds[key] += time.perf_counter() - started
+        yield item
 
 
 def _retrack_since_cut(player_frames: list[dict], cut_frame: int, pose_tracker: PoseTracker) -> None:
@@ -783,7 +1107,7 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
     # Long footage analyzed in windows (app/windows.py): each window's first frame is in
     # cut_frames, since tracking starts over there. A fixed camera's court does not move in the
     # skipped footage, so its court mapping breaks only at the camera's own cuts.
-    window_starts = {start for start, _ in inputs.get("windows") or ()}
+    window_starts = set(inputs.get("window_cuts") or ())
     court_cuts = ([cut for cut in cut_frames if cut not in window_starts]
                   if window_starts and profile in COURT_PROFILES else cut_frames)
     court_seconds = None
@@ -970,13 +1294,15 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                   court: list[list[float]] | None = None, rim_frame: int | None = None,
                   rim_time_s: float | None = None, pose_model: str = "yolo26s-pose",
                   court_landmarks: dict | None = None, auto_court: bool = False,
-                  court_standard: str = "nba") -> dict:
+                  court_standard: str = "nba", speed: str | None = None) -> dict:
     if mode not in {"form", "form_match", "one_on_one"} or handedness not in {"left", "right"}:
         raise ValueError("Invalid analysis mode or shooting hand")
     if court_standard not in STANDARDS:
         raise ValueError(f"Court standard must be one of: {', '.join(STANDARDS)}.")
     report = progress or (lambda _value, _message: None)
     profile = camera_profile(camera)
+    # Game analysis only: form modes always run in full.
+    speed = resolve_speed(speed, profile) if mode == "one_on_one" else Speed()
     court, court_ignored = _applied_court(validate_court(court), mode, profile)
     game_mode = mode == "one_on_one"
     stage_times = {}
@@ -1009,11 +1335,34 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         ball_model_path = configured_ball_model or str(_ensure_model(BALL_MODEL, BALL_MODEL_URL))
         ball_model = _shared_model(("yolo", ball_model_path), lambda: YOLO(ball_model_path), loaded_models)
     pipeline_request = _pipeline_request()
-    pipeline_depth = (2 if game_mode and isinstance(ball_model, BasketballDetector)
+    pipeline_depth = (3 if game_mode and isinstance(ball_model, BasketballDetector)
                       and ball_model.backend in {"coreml", "mlx"} and device == "mps" else 1) if pipeline_request == "auto" else int(pipeline_request)
     prefetch_detector = None
     pipeline_fallback = None
-    if pipeline_depth == 2:
+    # Form mode overlaps the detector with the pose model too (app/form_loop.py). It has no
+    # side crops, so the one detector session serves the second thread.
+    form_overlap = (not game_mode and isinstance(ball_model, BasketballDetector)
+                    and (pipeline_depth == 2 or (pipeline_request == "auto" and ball_model.backend in {"coreml", "mlx"})))
+    form_schedule = IdleSchedule(_form_idle_stride()) if form_overlap and _form_idle_stride() > 1 else None
+    form_memo = None
+    form_detectors = [ball_model]
+    if form_overlap:
+        pipeline_depth = 2
+        sessions = _form_detectors()
+        if sessions == "2" or (sessions == "auto" and form_schedule is None):
+            # A second session (the one game mode prefetches with) reads the frame after next:
+            # one session leaves the GPU idle while its call is on the CPU.
+            try:
+                form_detectors.append(_basketball_detector("prefetch", loaded_models, backend=ball_model.backend)[1])
+                pipeline_depth = 3
+            except Exception as exc:
+                if sessions == "2":
+                    raise
+                pipeline_fallback = f"Second detector session initialization failed: {type(exc).__name__}: {exc}"
+                logging.warning("%s; reading one frame ahead", pipeline_fallback, exc_info=True)
+        if os.environ.get("BALLFORM_FORM_REUSE", "1") != "0":
+            form_memo = DetectionMemo.for_clip(input_path, ball_model)
+    elif pipeline_depth >= 2:
         if not game_mode or not isinstance(ball_model, BasketballDetector):
             raise ValueError("Two-frame inference requires the basketball-trained game detector.")
         try:
@@ -1021,15 +1370,15 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             # remains available for side crops on the current frame.
             _, prefetch_detector = _basketball_detector("prefetch", loaded_models, backend=ball_model.backend)
         except Exception as exc:
-            if pipeline_request == "2":
+            if pipeline_request in {"2", "3"}:
                 raise
             pipeline_fallback = f"Prefetch detector initialization failed: {type(exc).__name__}: {exc}"
             logging.warning("%s; analyzing one frame at a time", pipeline_fallback, exc_info=True)
             pipeline_depth = 1
     static_ball_filter = static_ball_filter_enabled(profile) and game_mode
     court_vision = CandidateCourtVision(game_pose_model, ball_model, device, profile, court,
-                                        static_filter=StaticBallFilter() if static_ball_filter else None
-                                        ) if game_mode else None
+                                        static_filter=StaticBallFilter() if static_ball_filter else None,
+                                        speed=speed) if game_mode else None
     capture = cv2.VideoCapture(str(input_path))
     if not capture.isOpened():
         raise ValueError("OpenCV could not decode this video. Try exporting it as H.264 MP4.")
@@ -1044,13 +1393,15 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         # Fit before the long frame loop so an unusable marking fails fast.
         court_landmarks, calibration = fit_calibration(court_landmarks, width, height)
     # Preserve more release/contest detail than the original 15 FPS pipeline.
-    stride = max(1, int(np.ceil(fps / 30.0)))
+    stride = speed.stride(fps)
     analyzed_fps = fps / stride
+    # Which frames are analyzed: every stride-th, or fewer while the ball is not in play.
+    pace = Pace(speed, fps)
     stage_times["model_loading_and_setup"] = time.perf_counter() - stage_started
     # Long footage: a detector-only scan finds where a shot can be, and the frame loop below
     # reads only those windows (app/windows.py). None on shorter clips, which run as before.
     frame_windows = scan_report = None
-    if shot_windows.applies(game_mode, total / fps, isinstance(ball_model, BasketballDetector)):
+    if shot_windows.applies(game_mode, total / fps, isinstance(ball_model, BasketballDetector), profile):
         stage_started = time.perf_counter()
         report(.02, "Scanning the video for shots")
         scanned, scan_report = shot_windows.scan(
@@ -1122,7 +1473,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     elif auto_rim and profile in COURT_PROFILES:
         report(.06, "Looking for the hoop")
         try:
-            fallback_rims, rim_tile_search = fixed_hoop_candidates(
+            fallback_rims, rim_tile_search = (form_memo.hoop_search if form_memo else fixed_hoop_candidates)(
                 input_path, _basketball_detector("ball", loaded_models)[1])
         except Exception as exc:  # Per-frame detection still runs without it.
             rim_detection_error = f"{type(exc).__name__}: {exc}"
@@ -1132,7 +1483,10 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     handler_tracker = BallHandlerTracker(width / height) if game_mode else None
     prefetch_ball_seconds = 0.0
     prefetched_frames = 0
+    form_pose_seconds = 0.0
     prefetch_waits: dict[int, float] = {}
+    # Seconds of the frame loop's own thread per stage; the stages it waits in say what bounds it.
+    loop_seconds: dict[str, float] = defaultdict(float)
     stage_started = time.perf_counter()
     with ExitStack() as resources:
         resources.callback(capture.release)
@@ -1143,20 +1497,113 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         landmarker = None if game_mode else resources.enter_context(mp.tasks.vision.PoseLandmarker.create_from_options(options))
         prefetch_executor = (resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="ballform-next-frame"))
                              if prefetch_detector else None)
+        if form_overlap:
+            frames = form_frames(
+                capture, stride, DetectorPool(form_detectors, form_memo).detect,
+                resources.enter_context(ThreadPoolExecutor(max_workers=len(form_detectors),
+                                                           thread_name_prefix="ballform-form-detector")),
+                form_schedule, prefetch_waits, ahead=len(form_detectors))
+            resources.callback(frames.close)   # stops the decoder before the capture is released
+        elif court_vision and pipeline_depth >= 3 and not pace.active:
+            # Decoding, the gray and Lab conversions and the detector run ahead on other threads.
+            frames = _FrameFeed(capture, stride, prefetch_detector, prefetch_executor, prefetch_waits,
+                                gray=True, lab=True, windows=frame_windows)
+            resources.callback(frames.close)
+        elif court_vision and pipeline_depth >= 3:
+            # A speed setting chooses the frames from what the earlier ones showed (speed.Pace),
+            # so only the decoding runs ahead; the choice is made in order, as without the thread.
+            decoder = _ReadAhead(capture)
+            resources.callback(decoder.close)
+            frames = _sampled_frames(decoder, stride, prefetch_detector, prefetch_executor, prefetch_waits,
+                                     keep=pace.keep, windows=frame_windows)
+        else:
+            frames = _sampled_frames(capture, stride, prefetch_detector, prefetch_executor, prefetch_waits,
+                                     keep=pace.keep if pace.active else None, windows=frame_windows)
+        # Game mode: the frame whose detection has been started and not yet collected.
+        waiting: dict | None = None
+
+        def collect(entry: dict) -> None:
+            """Wait for a started frame's poses and ball."""
+            nonlocal previous_ball, prior_ball
+            lap = time.perf_counter()
+            players, landmark_maps, ball = court_vision.finish(entry.pop("job"))
+            entry.update(players=players, landmark_maps=landmark_maps, ball=ball,
+                         possession=court_vision.possession, unposed=court_vision.unposed,
+                         rims=court_vision.rims, events=court_vision.events)
+            ball_candidates[entry["frame"]] = court_vision.ball_candidates
+            raw_people_counts.append(court_vision.raw_people)
+            if ball:
+                balls.append(ball)
+                prior_ball = previous_ball
+                previous_ball = ball
+            pace.observe(entry["frame"], ball, [box for _, box in court_vision.rims] + entry.pop("hoops"),
+                         court_vision.events, width / height)
+            loop_seconds["vision_finish"] += time.perf_counter() - lap
+
+        def record(entry: dict) -> None:
+            """A collected frame's CPU work: appearance, identities, the handler and net flow."""
+            nonlocal processed
+            lap = time.perf_counter()
+            frame, players, ball = entry["image"], entry["players"], entry["ball"]
+            lab = entry["lab"]
+            if lab is None and players:
+                lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+            for pose, look in zip(players, body_looks(lab, players) if players else ()):
+                pose.appearance, pose.look = jersey_descriptor(frame, pose, lab), look
+            loop_seconds["appearance"] += (after_look := time.perf_counter()) - lap
+            pose_tracker.update(players)
+            poses.extend(players)
+            handler = handler_tracker.update(players, ball, entry["time_s"])
+            player_frames.append({"frame": entry["frame"], "time_s": entry["time_s"], "players": players,
+                                  "handler": handler, "ball": ball,
+                                  "possession": entry["possession"], "unposed": entry["unposed"],
+                                  "rims": entry["rims"] or fallback_rims, "events": entry["events"],
+                                  # Drawn in the review pass, which decodes the source again.
+                                  "drawn_poses": entry["landmark_maps"]})
+            loop_seconds["tracking"] += (after_tracking := time.perf_counter()) - after_look
+            # Below 30 fps, against the skipped frame one 30 fps step back (speed.Pace).
+            one_step_back = pace.before.pop(entry["frame"], None)
+            flows[entry["frame"]] = _net_flow(entry["previous_gray"] if one_step_back is None
+                                              else cv2.cvtColor(one_step_back, cv2.COLOR_BGR2GRAY),
+                                              entry["gray"], entry["frame_rim"])
+            loop_seconds["net_flow"] += time.perf_counter() - after_tracking
+            processed += 1
+            if processed % 5 == 0:
+                report(min(.88, .08 + .78 * entry["frame"] / max(1, total)),
+                       f"Analyzing frame {entry['frame']:,} of {total:,}")
+
         frame_no = -1
-        window_starts = {start for start, _ in frame_windows[1:]} if frame_windows else ()
-        for frame_no, frame, prefetched_objects, prefetch_seconds in _sampled_frames(
-                capture, stride, prefetch_detector, prefetch_executor, prefetch_waits, frame_windows):
+        next_window = 1  # the window whose first frame is still to come (long footage)
+        window_cuts: set[int] = set()  # the frames at which a window started
+        frames = _timed(frames, loop_seconds, "frame_wait")
+        while True:
+            # Game mode collects the previous frame before the next one is asked for: a speed
+            # setting chooses that frame from what the previous one showed.
+            if waiting:
+                collect(waiting)
+            item = next(frames, None)
+            if item is None:
+                break
+            frame_no, frame, prefetched_objects, prefetch_seconds, *prepared = item
             if prefetched_objects is not None:
                 prefetched_frames += 1
                 prefetch_ball_seconds += prefetch_seconds
             time_s = frame_no / fps
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            if frame_no in window_starts:
-                # A new window of long footage: everything tracked from frame to frame starts
-                # over, as it does at a camera cut, and scoring treats the window as its own shot
-                # of the camera.
+            gray, lab = prepared or (None, None)
+            if gray is None:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if frame_windows and next_window < len(frame_windows) and frame_no >= frame_windows[next_window][0]:
+                # The first frame of a new window of long footage: everything tracked from frame
+                # to frame starts over, as it does at a camera cut, and scoring treats the window
+                # as its own shot of the camera. The last window's final frame, already collected,
+                # gets its identities first.
+                while next_window < len(frame_windows) and frame_no >= frame_windows[next_window][0]:
+                    next_window += 1
+                if waiting:
+                    record(waiting)
+                    waiting = None
                 cut_frames.append(frame_no)
+                window_cuts.add(frame_no)
                 cut_detector = CutDetector()
                 pose_tracker.reset()
                 handler_tracker.reset()
@@ -1166,79 +1613,105 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                     court_vision.static_filter.reset()
                 if court_vision.hoops:
                     court_vision.hoops.reset()
-            cut_frame = cut_detector.observe(frame_no, gray) if cut_detector else None
-            if cut_frame is not None:
-                cut_frames.append(cut_frame)
-                _retrack_since_cut(player_frames, cut_frame, pose_tracker)
-                if handler_tracker:
-                    handler_tracker.reset()
-                previous_ball = None
-                prior_ball = None
-                if court_vision and court_vision.static_filter:
-                    court_vision.static_filter.reset()
-                if court_vision and court_vision.hoops:
-                    court_vision.hoops.reset()
             frame_rim = tracked_rims.get(frame_no) if profile == "moving" else rim
-            # The rims the detector saw on the previous analyzed frame.
-            seen_rims = court_vision.rims if court_vision else form_rims
-            if auto_rim and (seen_rims or fallback_rims):
-                frame_rim = xywh(max(seen_rims or fallback_rims)[1])
-            flow_rims[frame_no] = frame_rim
-            players = []
-            landmark_maps = []
             if court_vision:
+                # The previous frame has been collected; this one is started, and only then is
+                # the previous frame's CPU work done, while the Neural Engine and the GPU work
+                # on this one. What starting a frame reads (the ball, the hoops, the static-ball
+                # history, a cut) is settled by then; identities are not read by it.
+                lap = time.perf_counter()
+                cut_frame = cut_detector.observe(frame_no, gray)
+                if cut_frame is not None:
+                    previous_ball = None
+                    prior_ball = None
+                    if court_vision.static_filter:
+                        court_vision.static_filter.reset()
+                    if court_vision.hoops:
+                        court_vision.hoops.reset()
+                # The rims the detector saw on the previous analyzed frame.
+                seen_rims = court_vision.rims
+                if auto_rim and (seen_rims or fallback_rims):
+                    frame_rim = xywh(max(seen_rims or fallback_rims)[1])
+                flow_rims[frame_no] = frame_rim
                 hoops = [box for _, box in fallback_rims]
                 if frame_rim:
                     hoops.append((frame_rim[0], frame_rim[1], frame_rim[0] + frame_rim[2], frame_rim[1] + frame_rim[3]))
-                players, landmark_maps, ball = court_vision.detect(
-                    frame, frame_no, time_s, previous_ball, prior_ball, prefetched_objects=prefetched_objects,
-                    rims=hoops)
-                ball_candidates[frame_no] = court_vision.ball_candidates
-                raw_people_counts.append(court_vision.raw_people)
-                lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB) if players else None
-                for pose in players:
-                    pose.appearance = jersey_descriptor(frame, pose)
-                    pose.look = body_look(lab, pose)
-                pose_tracker.update(players)
-            else:
-                x1, y1, x2, y2 = 0, 0, width, height
-                if isinstance(ball_model, BasketballDetector):
-                    objects = ball_model.detect(frame) or []
+                loop_seconds["cut_detection"] += (after_cut := time.perf_counter()) - lap
+                entry = {"frame": frame_no, "time_s": time_s, "image": frame, "gray": gray, "lab": lab,
+                         "previous_gray": previous_gray, "frame_rim": frame_rim, "hoops": hoops,
+                         "job": court_vision.start(frame, frame_no, time_s, previous_ball, prior_ball,
+                                                   prefetched_objects=prefetched_objects, rims=hoops)}
+                loop_seconds["vision_start"] += time.perf_counter() - after_cut
+                previous_gray = gray
+                if waiting:
+                    record(waiting)
+                if cut_frame is not None:
+                    # After the previous frame has its identities: a cut is confirmed late, so
+                    # the frames since it are tracked again.
+                    cut_frames.append(cut_frame)
+                    _retrack_since_cut(player_frames, cut_frame, pose_tracker)
+                    handler_tracker.reset()
+                waiting = entry
+                continue
+            # Form mode. The rims the detector saw on the previous analyzed frame.
+            if auto_rim and (form_rims or fallback_rims):
+                frame_rim = xywh(max(form_rims or fallback_rims)[1])
+            flow_rims[frame_no] = frame_rim
+            players = []
+            landmark_maps = []
+            x1, y1, x2, y2 = 0, 0, width, height
+            if isinstance(ball_model, BasketballDetector):
+                # Read a frame ahead on the detector's thread, or here when not overlapped.
+                # None: a frame the idle schedule skipped, which keeps the last rims and shooter.
+                objects = prefetched_objects if form_overlap else ball_model.detect(frame) or []
+                ball = None
+                if objects is not None:
                     form_rims = rim_candidates(objects)
                     found = ball_candidates_from([(0, 0, width, height, objects)], width, height, frame_no, time_s)
                     ball = select_ball([candidate for candidate, _, _ in found], previous_ball, prior_ball, frame_no, time_s)
                     shooter = _lead_player(objects, shooter) or shooter
-                    if shooter is not None:
-                        pose_window = x1, y1, x2, y2 = _pose_window(shooter, pose_window, width, height)
-                else:
-                    ball = _track_ball(ball_model, frame, previous_ball, prior_ball, frame_no, time_s, width, height)
-                rgb = np.ascontiguousarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
-                result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), int(time_s * 1000))
-                for pose_landmarks in result.pose_landmarks:
-                    # Back from the crop to fractions of the whole frame.
-                    landmark_map = {i: ((x1 + float(v.x) * (x2 - x1)) / width, (y1 + float(v.y) * (y2 - y1)) / height,
-                                        float(v.visibility or 0)) for i, v in enumerate(pose_landmarks)}
-                    landmark_maps.append(landmark_map)
-                    players.append(PoseFrame(frame_no, time_s, {name: landmark_map[idx] for idx, name in POSE_NAMES.items()}))
+                if shooter is not None:
+                    pose_window = x1, y1, x2, y2 = _pose_window(shooter, pose_window, width, height)
+            else:
+                ball = _track_ball(ball_model, frame, previous_ball, prior_ball, frame_no, time_s, width, height)
+            rgb = np.ascontiguousarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
+            pose_started = time.perf_counter()
+            result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), int(time_s * 1000))
+            form_pose_seconds += time.perf_counter() - pose_started
+            for pose_landmarks in result.pose_landmarks:
+                # Back from the crop to fractions of the whole frame.
+                landmark_map = {i: ((x1 + float(v.x) * (x2 - x1)) / width, (y1 + float(v.y) * (y2 - y1)) / height,
+                                    float(v.visibility or 0)) for i, v in enumerate(pose_landmarks)}
+                landmark_maps.append(landmark_map)
+                players.append(PoseFrame(frame_no, time_s, {name: landmark_map[idx] for idx, name in POSE_NAMES.items()}))
+            if form_schedule:
+                form_schedule.observe(time_s, players[0].landmarks if players else None, ball, objects is not None)
             poses.extend(players)
-            handler = handler_tracker.update(players, ball, time_s) if handler_tracker else None
             player_frames.append({"frame": frame_no, "time_s": time_s, "players": players,
-                                  "handler": handler, "ball": ball,
-                                  "possession": court_vision.possession if court_vision else [],
-                                  "unposed": court_vision.unposed if court_vision else [],
-                                  "rims": (court_vision.rims if court_vision else form_rims) or fallback_rims,
-                                  "events": court_vision.events if court_vision else [],
+                                  "handler": None, "ball": ball,
+                                  "possession": [], "unposed": [],
+                                  "rims": form_rims or fallback_rims,
+                                  "events": [],
                                   # Drawn in the review pass, which decodes the source again.
                                   "drawn_poses": landmark_maps})
             if ball:
                 balls.append(ball)
                 prior_ball = previous_ball
                 previous_ball = ball
-            flows[frame_no] = _net_flow(previous_gray, gray, frame_rim)
+            # Below 30 fps, against the skipped frame one 30 fps step back (speed.Pace).
+            one_step_back = pace.before.pop(frame_no, None)
+            flows[frame_no] = _net_flow(previous_gray if one_step_back is None
+                                        else cv2.cvtColor(one_step_back, cv2.COLOR_BGR2GRAY), gray, frame_rim)
             previous_gray = gray
             processed += 1
             if processed % 5 == 0:
                 report(min(.88, .08 + .78 * frame_no / max(1, total)), f"Analyzing frame {frame_no:,} of {total:,}")
+        if waiting:
+            record(waiting)
+        # Read now: from here on another analysis may be using the shared models (FRAME_LOOP_DONE).
+        pose_fallback_calls = (getattr(game_pose_model, "fallback_calls", 0) - pose_fallback_calls_before
+                               if game_mode else None)
+        report(FRAME_LOOP_DONE, "Frames analyzed")
         if clip_calibration:
             waited = time.perf_counter()
             report(.88, "Calibrating the court from frames across the clip")
@@ -1257,6 +1730,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
               "ball_candidates": ball_candidates}
     if frame_windows is not None:
         inputs["windows"] = frame_windows
+        inputs["window_cuts"] = sorted(window_cuts)
     if os.environ.get("BALLFORM_SAVE_SCORING_INPUTS"):
         # Saved before scoring mutates identities, so a replay starts from the same state.
         save_scoring_inputs(inputs, output_dir / SCORING_INPUTS)
@@ -1272,8 +1746,12 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
 
     report(.92, "Rendering review video")
     stage_started = time.perf_counter()
+    # At an adaptive rate the review shows the frames of the idle rate, which are evenly spaced.
+    review_frames = ([f for f in player_frames if f["frame"] % pace.idle_stride == 0] if pace.adaptive
+                     else player_frames)
     review_encoder = _render_review_video(
-        input_path, output_dir / "annotated.mp4", stride, shots, player_frames, analyzed_fps, fps, scoring_rim,
+        input_path, output_dir / "annotated.mp4", pace.idle_stride, shots, review_frames,
+        fps / pace.idle_stride, fps, scoring_rim,
         handedness, label_players=game_mode, court_map=court_map,
         court_polygon=np.rint(np.asarray(court) * (width, height)).astype(np.int32) if court else None,
         windows=frame_windows)
@@ -1307,12 +1785,18 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                        for f in player_frames],
         }, indent=2))
     # A window's first frame is in cut_frames for scoring; the report counts the camera's cuts.
-    camera_cuts = [f for f in cut_frames if f not in window_starts] if frame_windows else cut_frames
+    camera_cuts = [f for f in cut_frames if f not in window_cuts] if frame_windows else cut_frames
     result = {
         "video": {"duration_s": round(total / fps, 2), "fps": round(fps, 2), "resolution": f"{width}×{height}",
                   "analyzed_fps": round(analyzed_fps, 2)},
         "camera_view": view, "camera_view_confidence": round(view_confidence, 2),
         "mode": mode, "handedness": handedness, "game_summary": game_summary,
+        # The speed setting and every lever it ran with (app/speed.py).
+        "analysis_speed": {**speed.to_dict(), "idle_stride": pace.idle_stride, "stride": stride,
+                           "frames_analyzed": processed,
+                           # False on a fixed camera asked for a faster setting: it ran in full.
+                           "setting_applied": speed.name == "accurate" or profile in MEASURED_PROFILES,
+                           "frames_added_while_ball_in_play": pace.extra_frames} if game_mode else None,
         "camera_profile": profile, "court_polygon": court, "court_polygon_ignored": court_ignored,
         "court_calibration": _court_summary(court_map, court_landmarks, fps) if court_map else None,
         "court_auto_calibration": court_auto,
@@ -1331,8 +1815,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                    "pose_backend_requested": os.environ.get("BALLFORM_POSE_BACKEND", "auto") if game_mode else None,
                    "pose_backend_fallback": pose_fallback,
                    "side_crop_pose_units": getattr(court_vision.pose_model, "side_units", None) if court_vision else None,
-                   "pose_calls_on_torch_fallback": (getattr(court_vision.pose_model, "fallback_calls", 0)
-                                                    - pose_fallback_calls_before) if court_vision else None,
+                   "pose_calls_on_torch_fallback": pose_fallback_calls,
                    "frame_pipeline_depth": pipeline_depth,
                    "static_ball_filter": {"enabled": static_ball_filter,
                                           "forced_side_crop_frames": court_vision.forced_side_crop_frames,
@@ -1389,12 +1872,14 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                         "rim_tracking_lost": rim_tracking_lost,
                         "pose_predict_calls": court_vision.pose_predict_calls if court_vision else None,
                         "pose_images": court_vision.pose_images if court_vision else None,
+                        "auto_side_pose_images": court_vision.auto_side_pose_images if court_vision else None,
                         "ball_crop_overlap_frames": court_vision.ball_crop_overlap_frames if court_vision else None,
                         "parallel_pose_frames": court_vision.parallel_pose_frames if court_vision else None,
                         "prefetched_full_ball_frames": prefetched_frames},
         "performance": {
             "stages_seconds": {name: round(seconds, 2) for name, seconds in stage_times.items()},
             "pipeline_waits": pipeline_waits,
+            "frame_loop_thread_seconds": {name: round(seconds, 2) for name, seconds in loop_seconds.items()},
             "review_video_encoder": review_encoder,
             "pipeline_timing_file": "pipeline_timing.json" if game_mode else None,
             "timing_note": "Pose and ball times are sums of inference work and can overlap each other and adjacent frames; do not add them to wall times. Vision wall time excludes prefetched full-frame detection. GPU timing includes tensor readback.",
@@ -1413,7 +1898,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             "note": "Long footage: a detector-only scan found where a shot could be and only those windows got "
                     "the full analysis. Shot times and frames are the source video's. The review video holds "
                     "the windows one after another; each frame is stamped with its source time.",
-            "windows": shot_windows.timeline(frame_windows, fps, stride),
+            # The review video shows the frames of the idle rate (below 30 fps at a speed setting).
+            "windows": shot_windows.timeline(frame_windows, fps, pace.idle_stride),
             "analyzed_frames": len(player_frames),
             "analyzed_share": round(len(player_frames) / max(1, scan_report["frames_without_windows"]), 4)}
         result["diagnostics"]["scan"] = scan_report
@@ -1424,6 +1910,19 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             "the basket or, on a fixed camera, a ball going up. A shot it saw none of those for is not in a window "
             "and is not reported, and player identities start over in each window. "
             f"Set {shot_windows.ENV}=0 to analyze every frame.")
+    if not game_mode:
+        # Detector and pose seconds are work on two threads that overlap; the wait is how long
+        # the frame loop stood still for the detector.
+        result["performance"]["form_loop"] = {
+            "detector_overlapped": form_overlap, "detector_sessions": len(form_detectors), "frames": processed,
+            "detector_frames": (prefetched_frames if form_overlap
+                                else processed if isinstance(ball_model, BasketballDetector) else 0),
+            "detector_seconds": round(prefetch_ball_seconds, 2), "pose_seconds": round(form_pose_seconds, 2),
+            "detector_wait_seconds": round(sum(prefetch_waits.values()), 2),
+            # Frames whose objects came from an earlier job on the same file (form_loop.DetectionMemo).
+            "detector_frames_reused": form_memo.reused if form_memo else 0,
+            "idle_stride": form_schedule.stride if form_schedule else 1,
+            "detector_frames_skipped_idle": form_schedule.skipped if form_schedule else 0}
     if mode == "form_match":
         tilt = camera_tilt(input_path, poses)
         signatures = shot_signatures(poses, width / height, handedness, tilt or 0.0)
@@ -1479,7 +1978,7 @@ def analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, f
                   court: list[list[float]] | None = None, rim_frame: int | None = None,
                   rim_time_s: float | None = None, pose_model: str = "yolo26s-pose",
                   court_landmarks: dict | None = None, auto_court: bool = False,
-                  court_standard: str = "nba") -> dict:
+                  court_standard: str = "nba", speed: str | None = None) -> dict:
     """Run analysis and append elapsed time plus sampled peak process memory."""
     process = psutil.Process()
     peak_rss = [process.memory_info().rss]
@@ -1498,7 +1997,7 @@ def analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, f
     try:
         result = _analyze_video(input_path, output_dir, rim, progress, mode, handedness, camera,
                                 court, rim_frame, rim_time_s, pose_model, court_landmarks,
-                                auto_court, court_standard)
+                                auto_court, court_standard, speed)
     finally:
         stop.set()
         sampler.join()

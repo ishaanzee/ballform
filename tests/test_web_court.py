@@ -108,7 +108,7 @@ def test_status_poll_reconnects_with_backoff_and_resumes_after_a_reload():
     # The page was reloaded with a job in progress: it polls that job again, through network
     # errors and a non-JSON 503, then carries on from the server's answer.
     page = poll_harness(["drop", "drop", 503, "drop", queued, interrupted])
-    assert page["waits"] == [1000, 2000, 4000, 8000, 1000]  # backoff, then the usual second
+    assert page["waits"] == [1000, 2000, 4000, 8000, 250]  # backoff, then the usual quarter second
     assert page["shown"][1].startswith("Reconnecting to the Mac") and "next in 1s" in page["shown"][1]
     assert page["shown"][5:] == [queued["message"], "The server restarted.", "The server restarted."]
     assert page["error"] and not page["retryHidden"] and page["stored"] == {}

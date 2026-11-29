@@ -2,7 +2,7 @@
 
 Game mode costs about 100 ms per analyzed frame (a detector call, up to two side ball crops,
 three pose views), 3-4x real time, and in a full game or a practice session much of that is
-spent on frames that cannot hold a shot. Above ``MIN_SECONDS`` of footage the analyzer first
+spent on frames that cannot hold a shot. Above ``MIN_SECONDS`` of moving-camera footage the analyzer first
 scans the whole video with the basketball detector alone, on the full frame, ``SCAN_FPS`` times
 a second (``scan``), and marks the scanned frames where a shot may be under way (``marked``):
 
@@ -18,8 +18,10 @@ follow-up. Windows that touch are merged. The frame loop then reads only the fra
 windows, starting its tracking state at each window as it does after a camera cut, and every
 frame number and time it reports stays the source video's.
 
-``BALLFORM_WINDOWED=0`` turns it off, ``=1`` forces it on a clip of any length, and
-``BALLFORM_WINDOWED_MIN_S`` moves the length it starts at. Below that length nothing here runs.
+It is automatic for the moving camera profile only. ``BALLFORM_WINDOWED=0`` turns it off,
+``=1`` forces it on a clip of any length and on the fixed profiles (courtside, elevated), where
+the scan misses more, and ``BALLFORM_WINDOWED_MIN_S`` moves the length it starts at. Below
+that length nothing here runs.
 Measured recall, equivalence with the full analysis and speed are in docs/performance.md.
 """
 from __future__ import annotations
@@ -108,13 +110,18 @@ def min_seconds() -> float:
         raise ValueError(f"{ENV_MIN_S} must be a number of seconds.") from None
 
 
-def applies(game_mode: bool, duration_s: float, has_detector: bool = True) -> bool:
+def applies(game_mode: bool, duration_s: float, has_detector: bool = True, profile: str = "moving") -> bool:
     """Whether this analysis is scanned and windowed: game mode with the basketball detector,
-    and either forced on or long enough."""
+    and either forced on, or long enough footage from a moving camera.
+
+    Fixed cameras (courtside, elevated) are windowed only when forced: the scan reads the full
+    frame alone, where their far ball and hoop are a few pixels, and on two fixed test videos
+    it kept 15 of the 17 shots the full analysis found (docs/performance.md).
+    """
     choice = requested()
     if not game_mode or not has_detector or choice == "0":
         return False
-    return choice == "1" or duration_s >= min_seconds()
+    return choice == "1" or (profile == "moving" and duration_s >= min_seconds())
 
 
 class Ball(NamedTuple):

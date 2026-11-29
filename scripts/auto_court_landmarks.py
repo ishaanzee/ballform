@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -56,11 +57,11 @@ def proposals(job: str, jobs_dir: Path, step_s: float, standard: str) -> dict:
     width, height = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)), int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
     step = max(1, round(step_s * fps))
     found, frame = [], 0
-    while True:
-        ok, image = capture.read()
-        if not ok:
-            break
+    while capture.grab():  # only the frames tried are converted
         if frame % step == 0:
+            ok, image = capture.retrieve()
+            if not ok:
+                break
             proposal = propose(image, standard).to_dict()
             proposal["frame"] = frame
             found.append(proposal)
@@ -76,7 +77,8 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=OUT, help="landmarks file to update (default eval/court_landmarks.json)")
     parser.add_argument("--step-s", type=float, default=.5, help="seconds between the frames tried")
     parser.add_argument("--standard", default="nba")
-    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 2)),
+                        help="clips fitted at once, one process each (default: the cores less two, at most 8)")
     parser.add_argument("--cache", type=Path, help="JSON of raw proposals per job: read if present, else written")
     args = parser.parse_args()
     ids = job_ids(args.labels or [ROOT / "eval" / "labels.csv"])

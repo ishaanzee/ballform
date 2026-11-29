@@ -89,6 +89,19 @@ def test_requests_are_answered_while_jobs_run_and_wait(live):
     assert time.monotonic() - started < 5
 
 
+def test_cleaning_up_job_folders_does_not_hold_up_the_next_analysis(live, monkeypatch):
+    import threading
+    cleaning, finish = threading.Event(), threading.Event()
+    monkeypatch.setattr(main, "_cleanup", lambda: (cleaning.set(), finish.wait(30)))
+    live.release.set()
+    first, second = submit(live), submit(live)
+    try:
+        wait_for(lambda: live.get(f"/api/jobs/{second}").json()["status"] == "complete")
+        assert cleaning.is_set()  # the scan after the first job is still going
+    finally:
+        finish.set()
+
+
 def test_a_job_that_raises_outside_the_analysis_does_not_stop_the_queue(live, monkeypatch, caplog):
     real_run = main._run
     monkeypatch.setattr(main, "_run", lambda job_id, *args, **kwargs: (
@@ -402,3 +415,48 @@ def test_upload_accepts_form_match_mode_and_rejects_unknown_modes(client, monkey
     assert response.json()["pose_model_requested"] is None
     assert client.post("/api/jobs", files={"video": ("ft.mp4", b"video", "video/mp4")},
                        data={"mode": "player_match"}).status_code == 422
+
+
+def multipart(parts, boundary="ballformtestboundary"):
+    """A multipart body from (name, filename or None, bytes) parts, in the order given."""
+    body = b""
+    for name, filename, content in parts:
+        file = f'; filename="{filename}"' if filename is not None else ""
+        body += f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"{file}\r\n\r\n'.encode() + content + b"\r\n"
+    return body + f"--{boundary}--\r\n".encode(), {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+
+def test_the_video_is_written_straight_into_its_job_folder(client, monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "_run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    video = bytes(range(256)) * 3000 + b"\r\n--not the boundary\r\n" + b"tail"  # 768 KB with a decoy inside
+    # Options after the file, as a page may send them; an empty option and an unknown one.
+    body, headers = multipart([("mode", None, b"one_on_one"), ("video", "Clip.MOV", video),
+                               ("camera", None, b"moving"), ("handedness", None, b""), ("extra", None, b"1"),
+                               ("thumbnail", "t.png", b"png")])
+    response = client.post("/api/jobs", content=body, headers=headers)
+    assert response.status_code == 202
+    job = main.JOBS_DIR / response.json()["job_id"]
+    assert [path.name for path in job.iterdir()] == ["input.mov"] and (job / "input.mov").read_bytes() == video
+    assert calls[0][0][1:6] == (job / "input.mov", None, "one_on_one", "right", "moving")
+    assert calls[0][1]["auto_court"] is True
+
+
+def test_an_upload_that_is_refused_leaves_nothing_behind(client, monkeypatch):
+    monkeypatch.setattr(main, "_run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "MAX_BYTES", 1000)
+    too_large = client.post("/api/jobs", files={"video": ("shot.mp4", b"x" * 5000)}, data={"mode": "form"})
+    assert too_large.status_code == 413 and "750 MB" in too_large.json()["detail"]
+    wrong_type = client.post("/api/jobs", files={"video": ("shot.txt", b"video")})
+    assert wrong_type.status_code == 415
+    late_option, headers = multipart([("video", "shot.mp4", b"video"), ("mode", None, b"invalid")])
+    assert client.post("/api/jobs", content=late_option, headers=headers).status_code == 422
+    assert not list(main.JOBS_DIR.iterdir())
+    # No video at all is answered as a missing field, whatever else was sent.
+    for response in (client.post("/api/jobs", data={"mode": "form"}),
+                     client.post("/api/jobs", content=b"{}", headers={"Content-Type": "application/json"}),
+                     client.post("/api/jobs", content=multipart([("video", None, b"text")])[0], headers=headers)):
+        assert response.status_code == 422 and response.json()["detail"][0]["loc"] == ["body", "video"]
+    broken = client.post("/api/jobs", content=b"--ballformtestboundary\r\nnot a header\r\n\r\n", headers=headers)
+    assert broken.status_code == 400
+    assert not list(main.JOBS_DIR.iterdir())
