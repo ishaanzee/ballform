@@ -1332,8 +1332,12 @@ def stage_review(args):
 def stage_export(args):
     """COCO dataset in the layout rfdetr reads: <split>/_annotations.coco.json beside the images."""
     clips = plan(not args.no_staged)
-    records = final_records(clips)
-    root = DATA / "dataset"
+    export_records(final_records(clips), clips, DATA / "dataset")
+
+
+def export_records(records, clips, root, extra_images=None):
+    """Write `records` as the COCO dataset under `root`. `extra_images(record, frame)` may yield
+    further (file name suffix, image, boxes, tags) cut from a record's frame (version 2's hoop crops)."""
     categories = [{"id": i, "name": name, "supercategory": "none"} for i, name in CLASS_NAMES.items()]
     splits = {name: {"info": {"description": "Ballform detector pseudo-labels; see docs/detector-finetune.md"},
                      "licenses": [], "categories": categories, "images": [], "annotations": []}
@@ -1362,14 +1366,28 @@ def stage_export(args):
             counts[(record["split"], kind, "images")] += 1
             for tag in record["tags"]:
                 counts[(record["split"], kind, "tag", tag.split(":")[0])] += 1
-            for box in record["boxes"]:
-                x1, y1, x2, y2 = box["box"]
-                if x2 - x1 < 1 or y2 - y1 < 1:
-                    continue
-                coco["annotations"].append({"id": len(coco["annotations"]) + 1, "image_id": image_id,
-                                            "category_id": box["cls"], "bbox": [x1, y1, x2 - x1, y2 - y1],
-                                            "area": (x2 - x1) * (y2 - y1), "iscrowd": 0, "source": box["src"]})
-                counts[(record["split"], kind, "box", CLASS_NAMES[box["cls"]], box["src"])] += 1
+            def annotate(image_id, boxes):
+                for box in boxes:
+                    x1, y1, x2, y2 = box["box"]
+                    if x2 - x1 < 1 or y2 - y1 < 1:
+                        continue
+                    coco["annotations"].append({"id": len(coco["annotations"]) + 1, "image_id": image_id,
+                                                "category_id": box["cls"], "bbox": [x1, y1, x2 - x1, y2 - y1],
+                                                "area": (x2 - x1) * (y2 - y1), "iscrowd": 0, "source": box["src"]})
+                    counts[(record["split"], kind, "box", CLASS_NAMES[box["cls"]], box["src"])] += 1
+
+            annotate(image_id, record["boxes"])
+            for suffix, image, boxes, tags in (extra_images(record, frame) if extra_images else ()):
+                name = f"{job}_{f:05d}_{suffix}.jpg"
+                cv2.imwrite(str(root / record["split"] / name), image, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                image_id = len(coco["images"]) + 1
+                coco["images"].append({"id": image_id, "file_name": name, "width": image.shape[1],
+                                       "height": image.shape[0], "job": job, "frame": f, "kind": kind,
+                                       "source_set": record["kind"], "group": record["group"], "tags": tags,
+                                       "why": [suffix]})
+                counts[(record["split"], kind, "images")] += 1
+                counts[(record["split"], kind, "tag", suffix)] += 1
+                annotate(image_id, boxes)
     for split, coco in splits.items():
         (root / split / "_annotations.coco.json").write_text(json.dumps(coco))
     groups = collections.defaultdict(set)

@@ -135,12 +135,31 @@ def resume_point(output, read=completed_epochs):
     return best
 
 
+EARLY_STOP_MARKER = "stopped-early.json"
+
+
 def training_plan(output, epochs, resume, read=completed_epochs):
-    """What `train` should do: ("fresh" | "resume" | "export", checkpoint, epochs already finished)."""
+    """What `train` should do: ("fresh" | "resume" | "export", checkpoint, epochs already finished).
+
+    A run that early stopping ended leaves `stopped-early.json`; resuming it exports, it does not
+    train on."""
     checkpoint, done = resume_point(output, read) if resume else (None, 0)
     if checkpoint is None:
         return "fresh", None, 0
-    return ("export" if done >= epochs else "resume"), checkpoint, done
+    stopped = (Path(output) / EARLY_STOP_MARKER).exists()
+    return ("export" if done >= epochs or stopped else "resume"), checkpoint, done
+
+
+def head_matches(model, checkpoint_path):
+    """True when the model's classification head is the checkpoint's, row for row (a warm start
+    that kept the classes, not one whose head was re-initialised)."""
+    import torch
+
+    saved = torch.load(checkpoint_path, map_location="cpu", weights_only=False)["model"]
+    head = model.model.model.class_embed
+    return (tuple(saved["class_embed.weight"].shape) == tuple(head.weight.shape)
+            and bool(torch.equal(saved["class_embed.weight"], head.weight.detach().cpu()))
+            and bool(torch.equal(saved["class_embed.bias"], head.bias.detach().cpu())))
 
 
 def wandb_environment(output, name, fresh=False, environ=None):
@@ -278,7 +297,16 @@ def train(args):
     weights = Path(args.weights).expanduser()
     weights.parent.mkdir(parents=True, exist_ok=True)
     # COCO weights are trained at 576; rfdetr interpolates the position embeddings to the 640 grid.
-    model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(weights))
+    if args.warm_start:
+        # Start from an earlier fine-tune of the same ten classes (weights only: a new optimizer
+        # and LR schedule). The head must come over unchanged, or the classes would be shuffled.
+        warm = Path(args.warm_start).expanduser()
+        model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(warm), num_classes=len(class_names))
+        if not head_matches(model, warm):
+            raise SystemExit(f"{warm}: classification head does not match the dataset's {len(class_names)} classes")
+        weights = warm
+    else:
+        model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(weights))
     action, checkpoint, done = training_plan(output, args.epochs, args.resume)
     if action == "export":
         print(f"{checkpoint} has all {done} of {args.epochs} epochs: nothing left to train, exporting", flush=True)
@@ -297,6 +325,7 @@ def train(args):
         recipe = {"model": "RF-DETR-M", "rfdetr": importlib.metadata.version("rfdetr"), "resolution": RESOLUTION, "epochs": args.epochs,
                   "batch_size": args.batch_size, "grad_accum": args.grad_accum, "lr": args.lr,
                   "multi_scale": args.multi_scale, "device": args.device, "classes": class_names,
+                  "dataset": data.name, "initial_weights": str(weights), "early_stop_patience": args.early_stop,
                   "train_images": len(json.loads((data / "train/_annotations.coco.json").read_text())["images"])}
         _time_training(timing, output, args.log_every, not args.keep_mps_cache, recipe)
         started = time.time()
@@ -307,8 +336,16 @@ def train(args):
                     grad_accum_steps=args.grad_accum, lr=args.lr, resolution=RESOLUTION, device=args.device,
                     num_workers=args.workers, tensorboard=False, progress_bar=None if args.quiet else "tqdm",
                     checkpoint_interval=10, multi_scale=args.multi_scale, **tracking,
+                    **({"early_stopping": True, "early_stopping_patience": args.early_stop} if args.early_stop else {}),
                     **({"resume": str(checkpoint)} if action == "resume" else {}))
         timing["wall_seconds"] = time.time() - started
+        _, trained = resume_point(output)
+        if args.early_stop and 0 < trained < args.epochs:
+            # Validation mAP did not improve for `early_stop` epochs. Marked, so that running the same
+            # command again exports the best checkpoint and does not train on.
+            (output / EARLY_STOP_MARKER).write_text(json.dumps({"epochs_trained": trained, "of": args.epochs,
+                                                                "patience": args.early_stop}))
+            print(f"stopped early after epoch {trained} of {args.epochs}", flush=True)
         steps = timing.get("step_seconds", [])
         warm = steps[2:] if len(steps) > 4 else steps
         timing.update(steps=len(steps), batch_size=args.batch_size, device=args.device, resumed_after_epoch=done,
@@ -589,6 +626,10 @@ def main(argv=None):
     p.add_argument("--wandb-run", help="W&B run name (default: the output folder's name)")
     p.add_argument("--resume", action="store_true",
                    help="continue from the checkpoint in --output if there is one (same settings as the first run)")
+    p.add_argument("--early-stop", type=int, default=0, metavar="EPOCHS",
+                   help="stop when validation mAP has not improved for this many epochs (0: never)")
+    p.add_argument("--warm-start", help="weights of an earlier fine-tune of the same classes to start from "
+                                        "(a .pth; default: the COCO weights)")
     p.add_argument("--verify-frame", help="an image to run through app/basketball.py after export")
     p.set_defaults(run=train)
     p = commands.add_parser("export", help="checkpoint -> ONNX in the shipped schema")

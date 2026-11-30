@@ -188,3 +188,24 @@ def test_wandb_run_id_is_kept_for_a_resumed_run(tmp_path, monkeypatch):
     train.main(["train", "--output", "out", "--wandb", "--multi-scale", "off"])
     assert (seen[0].wandb, seen[0].wandb_project, seen[0].wandb_run, seen[0].multi_scale) == (
         True, "ballform-detector", None, "off")
+
+
+def test_an_early_stopped_run_exports_when_resumed(tmp_path):
+    read = lambda path: 12
+    (tmp_path / "last.ckpt").write_bytes(b"x")
+    assert train.training_plan(tmp_path, 30, True, read)[0] == "resume"
+    (tmp_path / train.EARLY_STOP_MARKER).write_text("{}")
+    assert train.training_plan(tmp_path, 30, True, read) == ("export", tmp_path / "last.ckpt", 12)
+    assert train.training_plan(tmp_path, 30, False, read) == ("fresh", None, 0)
+
+
+def test_version_2_hoop_area_and_corrected_marks():
+    from scripts import build_detector_dataset_v2 as v2
+
+    reach = v2.extended([100, 50, 160, 70])
+    assert reach == [70, 5, 190, 154]                    # half a rim width each side, from above the ring to under the net
+    record = {"group": "yt:jzIBSgQpt-Q", "boxes": [{"cls": 10, "src": "rim_manual", "box": [20.0, 220.0, 52.0, 234.0]},
+                                                   {"cls": 10, "src": "rim_fixed", "box": [20.0, 220.0, 52.0, 234.0]}]}
+    fixed = v2.fixed_hoops(record)
+    assert fixed["boxes"][0]["box"] == [21.0, 223.0, 51.0, 234.0] and fixed["boxes"][1]["box"] == [20.0, 220.0, 52.0, 234.0]
+    assert v2.fixed_hoops({"group": "yt:other", "boxes": []}) == {"group": "yt:other", "boxes": []}

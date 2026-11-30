@@ -14,6 +14,12 @@ fi
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${BALLFORM_FINETUNE_OUTPUT:-$HOME/Documents/ballform-detector-data/runs/m640}"
+# The first run's settings are the defaults; a later run (scripts/run_detector_finetune_v2.sh) sets these.
+DATASET="${BALLFORM_FINETUNE_DATA:-$HOME/Documents/ballform-detector-data/dataset}"
+EPOCHS="${BALLFORM_FINETUNE_EPOCHS:-40}"
+EXTRA=()
+[ -n "${BALLFORM_FINETUNE_EARLY_STOP:-}" ] && EXTRA+=(--early-stop "$BALLFORM_FINETUNE_EARLY_STOP")
+[ -n "${BALLFORM_FINETUNE_WARM_START:-}" ] && EXTRA+=(--warm-start "$BALLFORM_FINETUNE_WARM_START")
 LOG="$OUT/train.log"
 PIDFILE="$OUT/run.pid"
 MAX_FAILURES=5
@@ -106,8 +112,9 @@ while true; do
     before="$(progress)"
     say "starting train --resume (attempt after $failures failures without progress), repository $REPO"
     PYTHONUNBUFFERED=1 uv run "${PACKAGES[@]}" python scripts/train_detector.py train \
-        --data "$HOME/Documents/ballform-detector-data/dataset" --output "$OUT" \
-        --epochs 40 --batch-size 4 --grad-accum 4 --device mps --quiet --resume --wandb \
+        --data "$DATASET" --output "$OUT" \
+        --epochs "$EPOCHS" --batch-size 4 --grad-accum 4 --device mps --quiet --resume --wandb \
+        ${EXTRA[@]+"${EXTRA[@]}"} \
         </dev/null >> "$LOG" 2>&1 &
     child=$!
     wait "$child"
