@@ -359,15 +359,37 @@ def train(args):
     best = output / "checkpoint_best_total.pth"
     if best.exists():
         model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(best), num_classes=len(class_names))
-    onnx_path = export_model(model, class_names, output / "basketball-rfdetr-ballform.onnx")
+    onnx_path = export_model(model, class_names, output / "basketball-rfdetr-ballform.onnx", check_frames(data))
     verify(onnx_path, args.verify_frame)
     return onnx_path
 
 
+def check_frames(data, count=6):
+    """A few validation images spread over the split, to check an export on real detections."""
+    files = sorted((Path(data) / "valid").glob("*.jpg"))
+    return [cv2.imread(str(path)) for path in files[:: max(1, len(files) // count)][:count]]
+
+
 # ---------------------------------------------------------------- export
 
-def export_model(model, class_names, target):
-    """Write `target` with the shipped schema from an rfdetr model whose head is in training order."""
+def set_difference(ref_logits, ref_boxes, logits, boxes, floor=-1.1):
+    """Largest gap between two models' detections taken as sets: for every (query, class) scoring
+    over `floor` (a sigmoid of 0.25, the app's threshold) in one, the nearest in the other by box
+    and that class's logit. 0.0 when neither has any.
+
+    The decoder's queries are the encoder's 300 best proposals; two near-tied proposals can swap
+    places between PyTorch and ONNX Runtime, which moves whole rows without changing a detection."""
+    worst = 0.
+    for a_logits, a_boxes, b_logits, b_boxes in ((ref_logits, ref_boxes, logits, boxes), (logits, boxes, ref_logits, ref_boxes)):
+        for query, category in zip(*np.nonzero(a_logits > floor)):
+            gap = np.abs(b_boxes - a_boxes[query]).max(axis=1) + np.abs(b_logits[:, category] - a_logits[query, category])
+            worst = max(worst, float(gap.min()))
+    return worst
+
+
+def export_model(model, class_names, target, frames=()):
+    """Write `target` with the shipped schema from an rfdetr model whose head is in training order.
+    `frames`: images to check the export on, besides a noise image."""
     import torch
 
     network = model.model.model
@@ -376,12 +398,13 @@ def export_model(model, class_names, target):
     if head.out_features != len(class_names) + 1:
         raise ValueError(f"Head has {head.out_features} outputs for {len(class_names)} classes")
     # Reference outputs in training order, to check the exported file against below.
-    probe = np.random.default_rng(0).integers(0, 255, (360, 640, 3), dtype=np.uint8)
+    probes = [np.random.default_rng(0).integers(0, 255, (360, 640, 3), dtype=np.uint8), *frames]
     network.eval()
+    references = []
     with torch.no_grad():
-        reference = network(torch.from_numpy(preprocess(probe)).to(head.weight.device, head.weight.dtype))
-    ref_logits = reference["pred_logits"].float().cpu().numpy()
-    ref_boxes = reference["pred_boxes"].float().cpu().numpy()
+        for probe in probes:
+            reference = network(torch.from_numpy(preprocess(probe)).to(head.weight.device, head.weight.dtype))
+            references.append((reference["pred_logits"].float().cpu().numpy(), reference["pred_boxes"].float().cpu().numpy()))
     weight, bias = reorder_head(head.weight.detach().cpu().numpy(), head.bias.detach().cpu().numpy(), rows)
     # Only the decoder's classification layer feeds `labels`; the encoder proposal heads rank
     # queries by their best class and stay as trained.
@@ -397,17 +420,23 @@ def export_model(model, class_names, target):
     shutil.copyfile(exported, target)
     import onnxruntime as ort
     session = ort.InferenceSession(str(target), providers=["CPUExecutionProvider"])
-    dets, labels = session.run(["dets", "labels"], {"input": preprocess(probe)})
-    worst = float(np.abs(dets - ref_boxes).max())
-    for slot, row in enumerate(rows):
-        if row is None:
-            if labels[..., slot].max() > -10:
+    used = [slot for slot, row in enumerate(rows) if row is not None]
+    worst, detections = 0., 0
+    for probe, (ref_logits, ref_boxes) in zip(probes, references):
+        dets, labels = session.run(["dets", "labels"], {"input": preprocess(probe)})
+        for slot, row in enumerate(rows):
+            if row is None and labels[..., slot].max() > -10:
                 raise SystemExit(f"Unused output {slot} can score")
-        else:
-            worst = max(worst, float(np.abs(labels[..., slot] - ref_logits[..., row]).max()))
+        trained = ref_logits[0][:, [rows[slot] for slot in used]]     # the trained rows, in schema order
+        exported = labels[0][:, used]
+        by_query = max(float(np.abs(dets - ref_boxes).max()), float(np.abs(exported - trained).max()))
+        # Query by query where the order held; else detection by detection (see set_difference).
+        worst = max(worst, by_query if by_query <= 1e-2 else set_difference(trained, ref_boxes[0], exported, dets[0]))
+        detections += int((exported > -1.1).any(axis=1).sum())
     if worst > 1e-2:
         raise SystemExit(f"Exported ONNX differs from the trained model by {worst:.4f}")
-    print(f"export matches the trained model (max difference {worst:.2e}); classes moved to their schema slots")
+    print(f"export matches the trained model (max difference {worst:.2e} over {len(probes)} images, "
+          f"{detections} detections); classes moved to their schema slots")
     (target.with_suffix(".json")).write_text(json.dumps({"classes": SCHEMA, "trained_order": class_names,
                                                          "resolution": RESOLUTION}, indent=1))
     return target
@@ -418,7 +447,8 @@ def export(args):
 
     model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(Path(args.checkpoint).expanduser()),
                          num_classes=len(dataset_class_names(Path(args.data).expanduser())))
-    target = export_model(model, dataset_class_names(Path(args.data).expanduser()), Path(args.onnx).expanduser())
+    target = export_model(model, dataset_class_names(Path(args.data).expanduser()), Path(args.onnx).expanduser(),
+                          check_frames(Path(args.data).expanduser()))
     verify(target, args.verify_frame)
 
 

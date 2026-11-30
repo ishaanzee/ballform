@@ -209,3 +209,16 @@ def test_version_2_hoop_area_and_corrected_marks():
     fixed = v2.fixed_hoops(record)
     assert fixed["boxes"][0]["box"] == [21.0, 223.0, 51.0, 234.0] and fixed["boxes"][1]["box"] == [20.0, 220.0, 52.0, 234.0]
     assert v2.fixed_hoops({"group": "yt:other", "boxes": []}) == {"group": "yt:other", "boxes": []}
+
+
+def test_export_check_tolerates_swapped_queries_but_not_changed_detections():
+    logits = np.full((4, 3), -8.)
+    logits[0, 1], logits[2, 0] = 2., 1.
+    boxes = np.array([[.1, .1, .05, .05], [.5, .5, .1, .1], [.7, .2, .05, .05], [.3, .8, .1, .1]])
+    order = [2, 1, 0, 3]                                            # two queries change places
+    assert train.set_difference(logits, boxes, logits[order], boxes[order]) < 1e-9
+    moved = boxes[order].copy()
+    moved[0] += .05                                                 # one detection's box differs
+    assert train.set_difference(logits, boxes, logits[order], moved) > .04
+    quiet = np.full((4, 3), -8.)
+    assert train.set_difference(quiet, boxes, quiet, boxes[order]) == 0.
