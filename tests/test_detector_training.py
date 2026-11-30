@@ -143,3 +143,32 @@ def test_blind_sets_are_named_for_exclusion():
     assert set(build.BLIND_FILES) >= {"holdout.csv", "holdout2.csv", "holdout3.csv", "holdout4.csv",
                                       "fixed-holdout.csv"}
     assert set(build.BLIND_STAGING) == {"holdout4", "fixed-holdout"}
+
+
+def test_resume_picks_the_furthest_readable_checkpoint(tmp_path):
+    epochs = {"last.ckpt": 7, "checkpoint_4.ckpt": 5, "checkpoint_best_total.pth": 9, "last_ema.pth": 9}
+    read = lambda path: epochs[path.name]
+    assert train.resume_point(tmp_path, read) == (None, 0)               # an empty folder starts fresh
+    for name in epochs:
+        (tmp_path / name).write_bytes(b"x")
+    assert train.resume_point(tmp_path, read) == (tmp_path / "last.ckpt", 7)   # weights-only .pth files never count
+    epochs["last.ckpt"] = None                                           # unreadable: the older archive is used
+    assert train.resume_point(tmp_path, read) == (tmp_path / "checkpoint_4.ckpt", 5)
+    assert train.completed_epochs(tmp_path / "last.ckpt") is None        # not a checkpoint at all
+
+
+def test_training_plan_follows_the_resume_flag(tmp_path):
+    read = lambda path: 3
+    assert train.training_plan(tmp_path, 40, True, read) == ("fresh", None, 0)
+    (tmp_path / "last.ckpt").write_bytes(b"x")
+    assert train.training_plan(tmp_path, 40, False, read) == ("fresh", None, 0)   # without --resume: start over
+    assert train.training_plan(tmp_path, 40, True, read) == ("resume", tmp_path / "last.ckpt", 3)
+    assert train.training_plan(tmp_path, 3, True, read) == ("export", tmp_path / "last.ckpt", 3)
+
+
+def test_train_arguments_include_resume(monkeypatch):
+    seen = []
+    monkeypatch.setattr(train, "train", seen.append)   # main() looks the function up when it builds the parser
+    train.main(["train", "--output", "out", "--resume", "--epochs", "3", "--device", "mps"])
+    train.main(["train", "--output", "out"])
+    assert [(a.resume, a.epochs, a.device) for a in seen] == [(True, 3, "mps"), (False, 40, "cuda")]

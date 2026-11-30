@@ -14,6 +14,9 @@ Training needs the rfdetr package, which is not a Ballform dependency:
     uv run --with "rfdetr[train,loggers]" --with onnx --with onnxsim \
         python scripts/train_detector.py train --data ~/Documents/ballform-detector-data/dataset \
         --output ~/Documents/ballform-detector-data/runs/m640
+
+`train --resume` continues from the checkpoint rfdetr leaves in the output folder after every epoch
+(scripts/run_detector_finetune.sh runs it in a retry loop).
 """
 from __future__ import annotations
 
@@ -98,23 +101,88 @@ def subset(data, out, limit):
     return Path(out)
 
 
-def _time_training(record):
-    """Make rfdetr's Lightning trainer report seconds per optimisation step into `record`."""
+def completed_epochs(path):
+    """Epochs finished in a full Lightning checkpoint, or None when the file cannot be resumed from."""
+    try:
+        import torch
+
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        if not checkpoint.get("optimizer_states") or "state_dict" not in checkpoint:
+            return None
+        # rfdetr saves at the end of a training epoch, where Lightning's `epoch` is still that epoch's index.
+        return int(checkpoint["epoch"]) + 1
+    except Exception as error:  # a truncated or foreign file: fall back to an older checkpoint
+        print(f"cannot resume from {path}: {error}")
+        return None
+
+
+def resume_point(output, read=completed_epochs):
+    """(checkpoint, epochs finished) for the furthest readable full checkpoint in `output`, or (None, 0).
+
+    rfdetr overwrites `last.ckpt` after every epoch and keeps `checkpoint_<epoch>.ckpt` every tenth; both
+    hold the weights, the optimizer, the LR schedule, the EMA weights and the best score so far. The
+    `.pth` files beside them hold weights only and are never resumed from."""
+    output = Path(output)
+    best = (None, 0)
+    for path in [output / "last.ckpt", *sorted(output.glob("checkpoint_*.ckpt"))]:
+        if path.is_file():
+            done = read(path)
+            if done is not None and done > best[1]:
+                best = (path, done)
+    return best
+
+
+def training_plan(output, epochs, resume, read=completed_epochs):
+    """What `train` should do: ("fresh" | "resume" | "export", checkpoint, epochs already finished)."""
+    checkpoint, done = resume_point(output, read) if resume else (None, 0)
+    if checkpoint is None:
+        return "fresh", None, 0
+    return ("export" if done >= epochs else "resume"), checkpoint, done
+
+
+def _time_training(record, output=None, every=50):
+    """Make rfdetr's Lightning trainer report seconds per step (one batch) into `record`.
+
+    With `output`, also print a line every `every` steps and append one line per finished epoch to
+    `epochs.jsonl` there, so a run that is restarted keeps its timings."""
     import pytorch_lightning as pl
     import rfdetr.training as training   # RFDETR.train() imports build_trainer from here when called
 
     class StepTimer(pl.Callback):
+        def on_train_epoch_start(self, trainer, module):
+            self.epoch_started, self.epoch_steps, self.validation_took = time.perf_counter(), [], None
+
         def on_train_batch_start(self, trainer, module, batch, batch_idx):
             self.started = time.perf_counter()
 
         def on_train_batch_end(self, trainer, module, outputs, batch, batch_idx):
-            record.setdefault("step_seconds", []).append(time.perf_counter() - self.started)
+            took = time.perf_counter() - self.started
+            record.setdefault("step_seconds", []).append(took)
+            self.epoch_steps.append(took)
+            if output is not None and (batch_idx + 1) % every == 0:
+                print(f"epoch {trainer.current_epoch + 1}/{trainer.max_epochs} step {batch_idx + 1}/"
+                      f"{trainer.num_training_batches}: {np.median(self.epoch_steps[-every:]):.2f} s/step, "
+                      f"{(time.perf_counter() - self.epoch_started) / 60:.1f} min into the epoch", flush=True)
 
         def on_validation_start(self, trainer, module):
             self.validation = time.perf_counter()
 
         def on_validation_end(self, trainer, module):
-            record.setdefault("validation_seconds", []).append(time.perf_counter() - self.validation)
+            self.validation_took = time.perf_counter() - self.validation
+            record.setdefault("validation_seconds", []).append(self.validation_took)
+
+        def on_train_epoch_end(self, trainer, module):   # validation has already run inside the epoch
+            if output is None or not self.epoch_steps:
+                return
+            metrics = {key: float(value) for key, value in trainer.callback_metrics.items() if key.startswith("val/")}
+            line = {"epoch": trainer.current_epoch + 1, "steps": len(self.epoch_steps),
+                    "seconds_per_step": float(np.median(self.epoch_steps)),
+                    "epoch_seconds": time.perf_counter() - self.epoch_started,
+                    "validation_seconds": self.validation_took, "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    **metrics}
+            with open(Path(output) / "epochs.jsonl", "a") as log:
+                log.write(json.dumps(line) + "\n")
+            print("epoch done", json.dumps(line), flush=True)
 
     build = training.build_trainer
 
@@ -140,21 +208,31 @@ def train(args):
     weights.parent.mkdir(parents=True, exist_ok=True)
     # COCO weights are trained at 576; rfdetr interpolates the position embeddings to the 640 grid.
     model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(weights))
-    timing = {}
-    _time_training(timing)
-    started = time.time()
-    model.train(dataset_dir=str(data), output_dir=str(output), epochs=args.epochs, batch_size=args.batch_size,
-                grad_accum_steps=args.grad_accum, lr=args.lr, resolution=RESOLUTION, device=args.device,
-                num_workers=args.workers, tensorboard=False, progress_bar=None if args.quiet else "tqdm")
-    timing["wall_seconds"] = time.time() - started
-    steps = timing.get("step_seconds", [])
-    warm = steps[2:] if len(steps) > 4 else steps
-    timing.update(steps=len(steps), batch_size=args.batch_size, device=args.device,
-                  seconds_per_step=float(np.median(warm)) if warm else None,
-                  images_per_second=args.batch_size / float(np.median(warm)) if warm else None)
-    timing.pop("step_seconds", None)
-    (output / "timing.json").write_text(json.dumps(timing, indent=1))
-    print("timing", json.dumps(timing))
+    action, checkpoint, done = training_plan(output, args.epochs, args.resume)
+    if action == "export":
+        print(f"{checkpoint} has all {done} of {args.epochs} epochs: nothing left to train, exporting", flush=True)
+    else:
+        print(f"resuming from {checkpoint} after epoch {done} of {args.epochs}" if action == "resume"
+              else f"training from {weights}, {args.epochs} epochs", flush=True)
+        timing = {}
+        _time_training(timing, output)
+        started = time.time()
+        # checkpoint_interval=10 is rfdetr's default, set here because resuming depends on it: last.ckpt
+        # is rewritten after every epoch and checkpoint_<epoch>.ckpt kept every tenth. (At 1, rfdetr
+        # drops last.ckpt and keeps a 0.5 GB file per epoch instead.)
+        model.train(dataset_dir=str(data), output_dir=str(output), epochs=args.epochs, batch_size=args.batch_size,
+                    grad_accum_steps=args.grad_accum, lr=args.lr, resolution=RESOLUTION, device=args.device,
+                    num_workers=args.workers, tensorboard=False, progress_bar=None if args.quiet else "tqdm",
+                    checkpoint_interval=10, **({"resume": str(checkpoint)} if action == "resume" else {}))
+        timing["wall_seconds"] = time.time() - started
+        steps = timing.get("step_seconds", [])
+        warm = steps[2:] if len(steps) > 4 else steps
+        timing.update(steps=len(steps), batch_size=args.batch_size, device=args.device, resumed_after_epoch=done,
+                      seconds_per_step=float(np.median(warm)) if warm else None,
+                      images_per_second=args.batch_size / float(np.median(warm)) if warm else None)
+        timing.pop("step_seconds", None)
+        (output / "timing.json").write_text(json.dumps(timing, indent=1))
+        print("timing", json.dumps(timing))
     # Export the best checkpoint of the run (rfdetr keeps the better of the regular and EMA weights),
     # not whatever the last step left in memory.
     best = output / "checkpoint_best_total.pth"
@@ -416,6 +494,8 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--limit", type=int, help="smoke test: train on this many images per split")
     p.add_argument("--quiet", action="store_true")
+    p.add_argument("--resume", action="store_true",
+                   help="continue from the checkpoint in --output if there is one (same settings as the first run)")
     p.add_argument("--verify-frame", help="an image to run through app/basketball.py after export")
     p.set_defaults(run=train)
     p = commands.add_parser("export", help="checkpoint -> ONNX in the shipped schema")

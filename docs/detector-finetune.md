@@ -1,6 +1,6 @@
 # detector fine-tune
 
-Everything needed to retrain the ball/rim detector on Ballform's own frames, short of the training run itself (2026-11-27). It is item 1 of [accuracy-roadmap.md](accuracy-roadmap.md). The full run has not been done: it needs either this Mac for about two and a half days or a rented GPU, and neither was approved.
+Everything needed to retrain the ball/rim detector on Ballform's own frames, short of the training run itself (2026-11-27). It is item 1 of [accuracy-roadmap.md](accuracy-roadmap.md). The full run was started on this Mac on 2026-11-29 (see "resuming after a restart").
 
 - `scripts/build_detector_dataset.py` builds the dataset (pseudo-labels, contact sheets, review, COCO export).
 - `scripts/train_detector.py` trains RF-DETR-M from COCO weights, exports ONNX in the shipped schema and compares old and new models.
@@ -131,6 +131,18 @@ uv run --with "rfdetr[train,loggers]" --with onnx --with onnxsim \
 ```
 
 Use `--device mps` on the Mac; on a 24 GB GPU `--batch-size 16 --grad-accum 1`. It downloads the COCO RF-DETR-M weights (386 MB) to `~/Documents/ballform-detector-data/weights/`, trains at 640 (the COCO weights are 576; rfdetr interpolates the position embeddings), keeps the best checkpoint by validation mAP, and writes `basketball-rfdetr-ballform.onnx` with a check that the export matches the trained model to 1e-2 and loads through `app/basketball.py`. On a rented GPU, copy the `dataset` folder (1.3 GB) and this repository; `export --checkpoint ... --onnx ...` redoes the export from a checkpoint.
+
+### resuming after a restart
+
+The run on this Mac goes through `scripts/run_detector_finetune.sh` (40 epochs, batch 4, grad-accum 4, MPS, output `~/Documents/ballform-detector-data/runs/m640`). If the Mac was restarted, or the run is otherwise not going, start it again with the same command; it continues from the last finished epoch:
+
+```bash
+cd ~/Documents/ballform/.claude/worktrees/finetune && nohup scripts/run_detector_finetune.sh </dev/null >/dev/null 2>&1 &
+```
+
+(The script is on the `detector-finetune-run` branch; use the path of whichever checkout holds it.) It refuses to start twice. It runs `train --resume` under `caffeinate -i`, retries a minute after a failure, and gives up after five failures in a row with no new epoch. The log is `train.log` in the output folder, one line per finished epoch goes to `epochs.jsonl`, and `run.pid` holds the PID of the loop (`kill` it to stop the run; the trainer stops with it). Closing the lid or sleeping only pauses the run. A restart or a kill loses the epoch in progress, nothing more.
+
+How resuming works, checked in rfdetr 1.12.1 (the launcher pins that version, and torch and Lightning with it): after every epoch, validation included, rfdetr rewrites `last.ckpt` (0.5 GB), a full Lightning checkpoint with the weights, optimizer, LR schedule, EMA weights, epoch count and best score so far; every tenth epoch it also keeps `checkpoint_<epoch>.ckpt`. `train --resume` passes the furthest readable one of these as `resume=`, falls back to an older one if `last.ckpt` cannot be read, starts fresh if there is none, and goes straight to the export if all epochs are done. The `.pth` files (`checkpoint_best_*.pth`, `last_ema.pth`) are weights only and are not resumed from. Tested by killing a 3-epoch run during epoch 2: it restarted at epoch 2, kept the first epoch's rows in `metrics.csv`, and exported. Resume with the settings the run started with; the LR schedule depends on `--epochs`.
 
 rfdetr numbers the ten classes 0–9 in training and has a spare eleventh slot. The export moves each classification row to its category id and leaves slot 0 dead (bias −20), which is the shipped layout. `tests/test_detector_training.py` covers that mapping.
 
