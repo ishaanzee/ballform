@@ -186,6 +186,8 @@ The script was run end to end on this Mac on 2026-11-27: 48 images, 1 epoch, bat
 
 A full run is 2,342 training images × 40 epochs = 93,680 image passes, plus 40 validation passes of 438 images.
 
+**The run started 2026-11-29, epoch 1:** 24.8 minutes (588 batches of 4, then 32 s of validation), 1.6 images a second with one other analysis job on the GPU, so about 16.5 hours for 40 epochs, not the 61 below. Validation mAP 50:95 after epoch 1 is 0.351. GPU memory peaked at 15.4 GB.
+
 | where | speed | time | cost |
 |---|---|---|---|
 | this Mac, as loaded as it was | 0.45 img/s measured | about 61 hours | none, but it holds the GPU the other jobs share |
