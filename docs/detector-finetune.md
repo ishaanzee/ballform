@@ -270,3 +270,23 @@ uv run python scripts/build_detector_dataset.py export
 ```
 
 `dense` and `crops` run the shipped detector (one process; about 25,000 calls). With `fast_rfdetr` importable they use the MLX backend. The review inputs that decide labels are `review/manual_hoops.json` (hand-marked hoops per fixed video), `review/static_verdicts.json` (still spots), `review/net_balls.json` (balls in nets) and `review/dropped_sources.json`; the sheets and verdicts of rounds 0–3 are in `review/`.
+
+## version 2: result (2026-11-30)
+
+The second run stopped after epoch 16 of 30 (no better validation mAP for 6 epochs); the best was epoch 10, mAP 50:95 0.655 (0.596 after its first epoch). Its export is `runs/m640-v2/basketball-rfdetr-ballform.onnx`; the comparison tables are `compare.log` (dataset-v2 test split) and `compare-first-dataset.log` beside it.
+
+On the dataset-v2 test split it finds 28 of 29 ball-in-basket boxes (shipped: 26) with 25 firings on no labeled ball in the basket (shipped: 199), 180 of 185 interpolated balls (154), 24 of 26 eye-checked balls at the net (25), and puts a false ball on 23 of 556 empty nets (204). The role classes are still found less often (player-jump-shot 63 of 79 against 76, layup-dunk 23 of 35 against 34, in-possession 27 of 38 against 36), and fixed-camera rims come with 216 detections on no labeled rim (14).
+
+**End to end on the dev set it is still behind the shipped detector**, though ahead of the first retrain (`eval/staging/speed/detector-precision/v2-model/`, paired with `fp32-main`):
+
+| 484 labeled shots | shipped | first retrain | second | gains / losses against shipped |
+|---|---|---|---|---|
+| found | 430 | 400 | 413 | 14 / 31 |
+| make/miss right, found in both | 386 of 398 | | 367 of 398 | 4 / 23 |
+| found and called right | 414 | 322 | 379 | 16 / 51 |
+| shot type right, found in both | 334 of 389 | | 321 of 389 | 12 / 25 |
+| false shots | 40 | 30 | 53 | 12 gone / 25 new |
+
+The outcome model refit leave-one-game-out on each detector's own runs: shipped 379 right of 389 called (429 shots found by the refit's matching), second 369 right of 382 called (412 shots), AUC 0.987 and 0.983. So about 9 of the 19 make/miss losses go away with an outcome model fitted to the new detector; the 17 fewer shots found and the 13 more false shots do not. Neither `app/outcome_model.json` nor the shipped detector file was changed.
+
+The export check compares detections as sets where the query order differs: two near-tied proposals can swap places between PyTorch and ONNX Runtime, which the old query-by-query check reported as a 2.4 difference on a correct export.
