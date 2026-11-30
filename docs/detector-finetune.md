@@ -1,6 +1,6 @@
 # detector fine-tune
 
-Everything needed to retrain the ball/rim detector on Ballform's own frames, short of the training run itself (2026-11-27). It is item 1 of [accuracy-roadmap.md](accuracy-roadmap.md). The full run was started on this Mac on 2026-11-29 (see "resuming after a restart").
+Everything needed to retrain the ball/rim detector on Ballform's own frames, short of the training run itself (2026-11-27). The second dataset and run are under "version 2". It is item 1 of [accuracy-roadmap.md](accuracy-roadmap.md). The full run was started on this Mac on 2026-11-29 (see "resuming after a restart").
 
 - `scripts/build_detector_dataset.py` builds the dataset (pseudo-labels, contact sheets, review, COCO export).
 - `scripts/train_detector.py` trains RF-DETR-M from COCO weights, exports ONNX in the shipped schema and compares old and new models.
@@ -119,6 +119,57 @@ What the review changed:
 - **Fixed footage is nine videos.** Frames from one camera are close to copies of each other; 1,950 frames are worth far fewer.
 - **The comparison split is pseudo-labeled by the old model.** Its ball recall there is inflated (a `track` label exists because it fired); `interp` balls and hand-marked rims are the fairer rows. The real test is `ballform-eval` on the blind sets, once, summary only.
 - Hard-negative mining for referee and stanchion false balls found none; crowd false balls on broadcast are 4 frames.
+
+## version 2 (2026-11-30)
+
+The first retrain (epoch 10 of the run on the dataset above) scored worse than the shipped detector on the dev set end to end: 400 found and 322 found-and-called-right of 484, against 430 and 414. The diagnosis (`scripts/detector_diagnosis/`) put it down to ball-in-basket no longer firing (28 training boxes), balls at the rim or in the net no longer detected, and shooters losing their player and role boxes at the release. `scripts/build_detector_dataset_v2.py` adds frames for each and exports `~/Documents/ballform-detector-data/dataset-v2`; `dataset` is unchanged. All new frames are broadcast dev clips (`eval/labels.csv`), go through the same `plan()` (blind clips refused) and inherit their game's split.
+
+| added | candidates | used | how |
+|---|---|---|---|
+| ball-in-basket after a labeled release | 793 frames: up to 3 per shot where the baseline run (`detector-precision/fp32-main`) fired the class at 0.3, the first frames of the firing | 269 | the shipped detector rerun on the frame; every one looked at; label = its box where a ball really is on the rim or in the net (136), plus the tight ball box where the reviewer accepted it (120); 30 have ball-in-basket only (ball hidden in the net or no good tight box); 119 are verified empty nets |
+| balls at the net the first retrain lost | 497 frames (`detector-diagnosis/net-balls/frames.json`) | 58 | the same check; 42 tight ball boxes, 43 ball-in-basket boxes, 10 verified empty nets |
+| frames around labeled releases | 1,755 frames (about 0.07 s and 0.2 s before and after each release) | 1,263 | the shipped detector's player, role, referee and number boxes at 0.5, ball and rim by the rules above; not reviewed, except the 161 whose ball sat in a net zone (138 confirmed) |
+| native 640 crops around hand-marked far hoops | | 300 | train only, 60 frames from each of the five train videos that have such a hoop (at most 60 px wide); the window is off-centre by a seeded jitter and the frame's boxes are cut to it |
+
+**What the eye check found: the shipped detector's ball-in-basket is mostly an empty net.** Of 631 frames where it fired at 0.3 in the first frames after a labeled release, a ball was on the rim or in the net in 178, not in 434, and 19 stayed unclear. Of the 388 "ball at the net" frames of the diagnosis that could be checked, the ball was there in 136 and the tight box was on a ball in 102; 242 of those boxes were on net cords, hands or heads. The class is now labeled only where a ball is; the first frames after a make, when the net still swings, are negatives, as in the first dataset. A detector trained this way fires the class on fewer frames per make than the shipped one, by design; whether the shot code gets enough of it is what the end-to-end score says.
+
+**An empty net is only used when the frame's ball is known:** exactly one ball candidate of 0.5 or more elsewhere, found again at native resolution, and looked at in a second round (129 of 169 accepted). 434 verified empty nets had no such ball and were left out, not exported with a ball missing. Also left out: 56 frames with a ball inside the net where ball-in-basket was silent, 31 with two ball candidates at the hoop, and what the reviewers could not decide (34 after a second look).
+
+**The ball in release frames.** The first dataset's rule holds: every confident moving track that covers the frame must put the ball on a sure detection or between two (1,224 frames). Where the tracks say nothing, the frame is still used if the baseline run's own tracker holds a ball on that very frame at 0.5 and the detector finds it again at 0.5 in the app's views and at 0.5 at native resolution (39 frames, source `release`, tag `release_relaxed`). With no ball established (24), a ball not found again (98) or a second, unexplained candidate (119), the frame is left out. A reviewed sample of the release frames' balls: `release` 33 of 39 right, 3 wrong, 3 unsure; `track` 27 of 30, 1 wrong; `interp` 28 of 30, none wrong.
+
+**Hand-marked hoops.** The two marks of `jzIBSgQpt-Q` were checked on all eight clips: both sat on the ring, one about 5 px left of it, not on the net. They were tightened (`[20,220,52,234]` to `[21,223,51,234]`, `[1213,250,1247,264]` to `[1219,251,1250,265]`; the old file is `review/manual_hoops.v1.json`). The marks of the other eight videos were looked at too and left as they are.
+
+Reviewers were Sonnet sub-agents, four at a time, as before. Round a: 1,181 hoop tiles (context, clean zoom, zoom with the boxes). Planted decoys (the same hoop a second before the release, with the boxes of the real frame): 58 of 59 called empty (1 unsure), 19 of 19 moved ball boxes rejected. Round a2: the 209 they left unsure, on larger tiles with the frame before; 24 of 24 decoys caught. Round b: 289 ball boxes; 41 of 41 moved boxes rejected. My own reading of 40 round-a verdicts, made before seeing theirs, agreed on 31 for the hoop and 34 for the box; they were unsure on 6 of the 9, a closer look put them right on 2, and 1 was a motion-blurred ball at the rim they called no ball. They never said "ball" where I saw none. Of 36 round-b verdicts I agreed on 32 (1 the risky way: a dark blur they accepted).
+
+5,292 frames: 2,250 fixed-camera and 3,042 broadcast.
+
+| | train fixed | train broadcast | valid fixed | valid broadcast | test fixed | test broadcast | all |
+|---|---|---|---|---|---|---|---|
+| frames | 1,550 | 2,273 | 292 | 290 | 408 | 479 | 5,292 |
+| ball | 1,356 | 2,246 | 292 | 286 | 408 | 474 | 5,062 |
+| ball-in-basket | 7 | 150 | 9 | 17 | 0 | 29 | 212 |
+| rim | 2,822 | 2,222 | 584 | 286 | 602 | 478 | 6,994 |
+| player | 11,092 | 18,738 | 2,668 | 2,327 | 3,635 | 3,821 | 42,281 |
+| player-in-possession | 68 | 157 | 41 | 12 | 18 | 20 | 316 |
+| player-jump-shot | 45 | 269 | 0 | 38 | 16 | 63 | 431 |
+| player-layup-dunk | 6 | 108 | 0 | 23 | 1 | 34 | 172 |
+| player-shot-block | 5 | 361 | 2 | 55 | 0 | 58 | 481 |
+| referee | 740 | 5,695 | 316 | 666 | 335 | 1,096 | 8,848 |
+| number | 1,132 | 9,751 | 875 | 1,065 | 649 | 2,048 | 15,520 |
+
+The train fixed column includes the 300 hoop crops. Splits are the first dataset's (54 groups train, 7 valid, 11 test).
+
+Rebuild: `candidates`, `detect` (GPU; stops after `--minutes`, run again until it reports all clips done), `label`, `sheets a`, verdicts into `review/v2a/verdicts/*.jsonl`, `sheets a2` and its verdicts, `apply a`, `label`, `sheets b`, verdicts, `apply b`, `label`, `export`.
+
+### the second run
+
+`scripts/run_detector_finetune_v2.sh` trains on `dataset-v2` into `~/Documents/ballform-detector-data/runs/m640-v2` (W&B run `m640-v2`), up to 30 epochs, stopping when validation mAP has not improved for 6 (`train --early-stop 6`), and then runs the test-split comparison, the dev set end to end and the outcome-model refit (`after-training.log`). It is the same launcher with other settings, so everything under "resuming after a restart" holds; start it again with
+
+```bash
+cd ~/Documents/ballform/.claude/worktrees/finetune && nohup scripts/run_detector_finetune_v2.sh </dev/null >/dev/null 2>&1 &
+```
+
+**It starts from the first run's best weights** (`runs/m640/keep-epoch20/checkpoint_best_ema.pth`, epoch 19, validation mAP 0.595), not from COCO (`train --warm-start`). The ten classes and their order are the same, and the load was checked: all 510 tensors of the checkpoint, the 11-row classification head among them, arrive unchanged (`train` refuses to start otherwise). Only weights are taken; the optimizer and LR schedule are new. No frame of the validation or test games was in the first run's training set, since the splits are the same. A run that early stopping ended leaves `stopped-early.json`, and running the command again then exports and does not train on.
 
 ## train
 
