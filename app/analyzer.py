@@ -194,7 +194,10 @@ def _game_pose_model(name: str, loaded: list[str] | None = None
 
 def _basketball_detector(role: str, loaded: list[str] | None = None,
                          backend: str | None = None) -> tuple[str, BasketballDetector]:
-    path = str(_ensure_model(ROOT / "models" / MODEL_FILENAME, MODEL_URL, MODEL_SHA256))
+    # BALLFORM_BALL_MODEL: another export in the same schema (a retrained detector being scored); no download, no hash.
+    override = os.environ.get("BALLFORM_BALL_MODEL")
+    path = str(Path(override).expanduser()) if override else str(
+        _ensure_model(ROOT / "models" / MODEL_FILENAME, MODEL_URL, MODEL_SHA256))
     backend = backend or os.environ.get("BALLFORM_BALL_BACKEND", "auto")
     units = os.environ.get("BALLFORM_COREML_UNITS", "CPUAndGPU")
     # "ball" and "prefetch" are separate sessions because they run concurrently.
