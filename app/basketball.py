@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import platform
 from pathlib import Path
 
@@ -60,7 +61,10 @@ def _load_fast_detector(path):
     """The MLX + Metal RF-DETR port (optional package `fast_rfdetr`); raises ImportError if absent."""
     from fast_rfdetr import FastBasketballDetector
     # Batch 2 is the side-crop pair; tracing it now keeps the first real call warm.
-    return FastBasketballDetector(str(path), warmup_batch_sizes=(1, 2))
+    # BALLFORM_BALL_PRECISION=fp16 is an experiment: about 12% faster a call, but its outputs differ from fp32's
+    # (near-tied candidates change query slots and confidences move by up to about 0.1). Off unless asked for.
+    precision = os.environ.get("BALLFORM_BALL_PRECISION", "fp32")
+    return FastBasketballDetector(str(path), precision=precision, warmup_batch_sizes=(1, 2))
 
 
 class BasketballDetector:

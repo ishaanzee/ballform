@@ -353,3 +353,16 @@ The gain is the share of frames skipped, less the scan (0.3x real time, a tenth 
 - Court calibration with windows was not run. A fixed camera keeps its calibration across windows and a moving camera's reaches only the window its calibration frame is in (as it reached only one camera shot before); the automatic calibration takes its sample frames from inside windows. Distances on long footage are unmeasured.
 - The web page and the client report map source times into the windowed review video; that was tested as arithmetic, not in a browser.
 - Skipped frames are still decoded (about 5 ms each at 1080p on the loaded machine, three passes). Seeking past long gaps would save most of that but was not tried, because frame-exact seeking is not guaranteed for every file.
+
+## detector kernels and precision, scored on the dev set (2026-11-30)
+
+Three reruns of `eval/labels.csv` (344 clips, 484 shots), each paired shot by shot with the first (`eval/staging/speed/detector-precision/`):
+
+| detector | found | found and called right | false shots | shot type right |
+|---|---|---|---|---|
+| fp32, kernels before | 430 | 414 | 40 | 353 |
+| fp32, faster matmul kernels (kernelopt `55a45db`) | 430 | 414 | 40 | 353 |
+| fp16 (`BALLFORM_BALL_PRECISION=fp16`) | 430 | 411 | 43 | 352 |
+
+- **Faster fp32 matmul kernels**: a custom matmul 5-10% faster than MLX's on the model's shapes with bias, GELU, residual + LayerNorm and the head transpose fused in, about 1.5 ms a call (30.1 to 28.4 ms, alternated on a shared GPU; 8% at batch 3). Raw outputs move by up to 1.2e-3 in a logit; no shot, outcome, type or false shot changed on the dev set (0 gains, 0 losses on every metric). They are kernelopt's default now. Where the time goes and the GPU's ceiling (6.1 TFLOPS with no memory traffic, against 4.2-4.7 in the model's matmuls) are in kernelopt's README and `rfdetr/op_profile.py`, `rfdetr/peak_probe.py`.
+- **fp16** is about 12% faster a call (24.9 against 28.2 ms in kernelopt's benchmark) and finds the same 430 shots, but every other change went the wrong way: make/miss 1 gain and 4 losses (p 0.38), 3 more false shots (p 0.25), 1 shot type lost. None is significant on its own. It stays off by default and is not part of any speed setting.
