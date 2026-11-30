@@ -172,3 +172,19 @@ def test_train_arguments_include_resume(monkeypatch):
     train.main(["train", "--output", "out", "--resume", "--epochs", "3", "--device", "mps"])
     train.main(["train", "--output", "out"])
     assert [(a.resume, a.epochs, a.device) for a in seen] == [(True, 3, "mps"), (False, 40, "cuda")]
+
+
+def test_wandb_run_id_is_kept_for_a_resumed_run(tmp_path, monkeypatch):
+    first = train.wandb_environment(tmp_path, "m640", fresh=True, environ={})
+    assert first["WANDB_RUN_ID"].startswith("m640-") and first["WANDB_RESUME"] == "allow"
+    assert first["WANDB_BASE_URL"] == train.WANDB_HOST
+    assert first["WANDB_DISABLE_CODE"] == first["WANDB_DISABLE_GIT"] == "true"
+    again = train.wandb_environment(tmp_path, "m640", environ={"WANDB_BASE_URL": "https://example.test"})
+    assert again["WANDB_RUN_ID"] == first["WANDB_RUN_ID"]              # a restart continues the same run
+    assert again["WANDB_BASE_URL"] == "https://example.test"
+    assert train.wandb_environment(tmp_path, "m640", fresh=True, environ={})["WANDB_RUN_ID"] != first["WANDB_RUN_ID"]
+    seen = []
+    monkeypatch.setattr(train, "train", seen.append)
+    train.main(["train", "--output", "out", "--wandb", "--multi-scale", "off"])
+    assert (seen[0].wandb, seen[0].wandb_project, seen[0].wandb_run, seen[0].multi_scale) == (
+        True, "ballform-detector", None, "off")

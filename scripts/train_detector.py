@@ -24,6 +24,7 @@ import argparse
 import collections
 import json
 import os
+import secrets
 import shutil
 import sys
 import time
@@ -45,6 +46,8 @@ OUTPUTS = len(SCHEMA) + 1
 BALLS, PLAYERS, RIM = {1, 2}, {4, 5, 6, 7, 8}, 10
 DEFAULT_DATA = Path.home() / "Documents/ballform-detector-data/dataset"
 DEFAULT_WEIGHTS = Path.home() / "Documents/ballform-detector-data/weights/rf-detr-medium.pth"
+WANDB_PROJECT = "ballform-detector"
+WANDB_HOST = "https://api.forge.coreweave.com"   # where `wandb login` put the credentials (~/.netrc)
 
 
 # ---------------------------------------------------------------- schema
@@ -140,17 +143,67 @@ def training_plan(output, epochs, resume, read=completed_epochs):
     return ("export" if done >= epochs else "resume"), checkpoint, done
 
 
-def _time_training(record, output=None, every=50):
+def wandb_environment(output, name, fresh=False, environ=None):
+    """Environment variables for a W&B run that continues across restarts, and uploads numbers only.
+
+    rfdetr's W&B logger takes a project and a run name but no run id, so a restarted training would
+    open a new run each time. The id is kept in `wandb-run-id.txt` in the output folder and handed to
+    wandb through its environment; a fresh training in the same folder gets a new id."""
+    environ = os.environ if environ is None else environ
+    id_file = Path(output) / "wandb-run-id.txt"
+    if fresh or not id_file.exists():
+        id_file.write_text(f"{name}-{secrets.token_hex(4)}\n")
+    settings = {"WANDB_RUN_ID": id_file.read_text().strip(), "WANDB_RESUME": "allow",
+                "WANDB_BASE_URL": environ.get("WANDB_BASE_URL", WANDB_HOST),
+                # Metrics and the settings below only: no code, git state, console output, package
+                # list or machine description. rfdetr logs no images and no checkpoints to W&B.
+                "WANDB_DISABLE_CODE": "true", "WANDB_DISABLE_GIT": "true", "WANDB_CONSOLE": "off",
+                "WANDB_X_SAVE_REQUIREMENTS": "false", "WANDB_X_DISABLE_META": "true", "WANDB_SILENT": "true"}
+    return settings
+
+
+def _time_training(record, output=None, every=50, release_mps=True, settings=None):
     """Make rfdetr's Lightning trainer report seconds per step (one batch) into `record`.
 
     With `output`, also print a line every `every` steps and append one line per finished epoch to
-    `epochs.jsonl` there, so a run that is restarted keeps its timings."""
+    `epochs.jsonl` there, so a run that is restarted keeps its timings.
+
+    On MPS it also hands cached GPU buffers back whenever the input size changes (`release_mps`).
+    Multi-scale training feeds eleven sizes from 320 to 960; the MPS allocator keeps the buffers of
+    every size it has seen, and without this the process grew past 30 GB within 250 steps."""
     import pytorch_lightning as pl
     import rfdetr.training as training   # RFDETR.train() imports build_trainer from here when called
+    import torch
+
+    on_mps = lambda module: module.device.type == "mps"
+    gigabytes = lambda: torch.mps.driver_allocated_memory() / 2 ** 30
 
     class StepTimer(pl.Callback):
+        size, peak, epoch_peak, sizes, slow_since = None, 0., 0., (), 0
+
+        def heartbeat(self, took=None):
+            """`heartbeat` in the output folder: the typical step time and since when steps have been
+            ten times slower (0 if they are not). Its age says when the last batch finished; the
+            launcher reads it to notice a stalled run."""
+            steps = record.get("step_seconds", [])
+            typical = float(np.median(steps)) if len(steps) >= 20 else 0.
+            if took is not None:
+                slow = typical and took > 10 * typical
+                self.slow_since = (self.slow_since or int(time.time() - took)) if slow else 0
+            if output is not None:
+                (Path(output) / "heartbeat").write_text(f"{typical:.3f} {self.slow_since}\n")
+
+        def on_validation_batch_end(self, trainer, module, *args, **kwargs):
+            self.heartbeat()
+
+        def on_fit_start(self, trainer, module):
+            for logger in trainer.loggers:   # the recipe, as the W&B run's config
+                if settings and type(logger).__name__ == "WandbLogger":
+                    logger.experiment.config.update(settings, allow_val_change=True)
+
         def on_train_epoch_start(self, trainer, module):
             self.epoch_started, self.epoch_steps, self.validation_took = time.perf_counter(), [], None
+            self.epoch_peak = 0.
 
         def on_train_batch_start(self, trainer, module, batch, batch_idx):
             self.started = time.perf_counter()
@@ -159,16 +212,34 @@ def _time_training(record, output=None, every=50):
             took = time.perf_counter() - self.started
             record.setdefault("step_seconds", []).append(took)
             self.epoch_steps.append(took)
+            self.heartbeat(took)
+            memory = ""
+            if on_mps(module):
+                size = tuple(batch[0].tensors.shape[-2:])
+                self.peak = max(self.peak, gigabytes())
+                self.epoch_peak = max(self.epoch_peak, self.peak)
+                self.sizes = (*self.sizes, size[-1])
+                if release_mps and size != self.size:
+                    torch.mps.empty_cache()
+                self.size = size
+                memory = f", GPU memory peak {self.peak:.1f} GB (input sizes {min(self.sizes)}-{max(self.sizes)})"
             if output is not None and (batch_idx + 1) % every == 0:
                 print(f"epoch {trainer.current_epoch + 1}/{trainer.max_epochs} step {batch_idx + 1}/"
                       f"{trainer.num_training_batches}: {np.median(self.epoch_steps[-every:]):.2f} s/step, "
-                      f"{(time.perf_counter() - self.epoch_started) / 60:.1f} min into the epoch", flush=True)
+                      f"{(time.perf_counter() - self.epoch_started) / 60:.1f} min into the epoch{memory}", flush=True)
+                self.peak, self.sizes = 0., ()
 
         def on_validation_start(self, trainer, module):
             self.validation = time.perf_counter()
+            if release_mps and on_mps(module):
+                torch.mps.empty_cache()
 
         def on_validation_end(self, trainer, module):
             self.validation_took = time.perf_counter() - self.validation
+            if on_mps(module):
+                self.epoch_peak = max(self.epoch_peak, gigabytes())
+                if release_mps:
+                    torch.mps.empty_cache()
             record.setdefault("validation_seconds", []).append(self.validation_took)
 
         def on_train_epoch_end(self, trainer, module):   # validation has already run inside the epoch
@@ -179,7 +250,7 @@ def _time_training(record, output=None, every=50):
                     "seconds_per_step": float(np.median(self.epoch_steps)),
                     "epoch_seconds": time.perf_counter() - self.epoch_started,
                     "validation_seconds": self.validation_took, "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    **metrics}
+                    "gpu_memory_peak_gb": round(self.epoch_peak, 2) if on_mps(module) else None, **metrics}
             with open(Path(output) / "epochs.jsonl", "a") as log:
                 log.write(json.dumps(line) + "\n")
             print("epoch done", json.dumps(line), flush=True)
@@ -215,7 +286,19 @@ def train(args):
         print(f"resuming from {checkpoint} after epoch {done} of {args.epochs}" if action == "resume"
               else f"training from {weights}, {args.epochs} epochs", flush=True)
         timing = {}
-        _time_training(timing, output)
+        tracking = {}
+        if args.wandb:
+            name = args.wandb_run or output.name
+            os.environ.update(wandb_environment(output, name, fresh=action == "fresh"))
+            tracking = {"wandb": True, "project": args.wandb_project, "run": name}
+            print(f"W&B run {os.environ['WANDB_RUN_ID']} in project {args.wandb_project} at "
+                  f"{os.environ['WANDB_BASE_URL']}", flush=True)
+        import importlib.metadata
+        recipe = {"model": "RF-DETR-M", "rfdetr": importlib.metadata.version("rfdetr"), "resolution": RESOLUTION, "epochs": args.epochs,
+                  "batch_size": args.batch_size, "grad_accum": args.grad_accum, "lr": args.lr,
+                  "multi_scale": args.multi_scale, "device": args.device, "classes": class_names,
+                  "train_images": len(json.loads((data / "train/_annotations.coco.json").read_text())["images"])}
+        _time_training(timing, output, args.log_every, not args.keep_mps_cache, recipe)
         started = time.time()
         # checkpoint_interval=10 is rfdetr's default, set here because resuming depends on it: last.ckpt
         # is rewritten after every epoch and checkpoint_<epoch>.ckpt kept every tenth. (At 1, rfdetr
@@ -223,7 +306,8 @@ def train(args):
         model.train(dataset_dir=str(data), output_dir=str(output), epochs=args.epochs, batch_size=args.batch_size,
                     grad_accum_steps=args.grad_accum, lr=args.lr, resolution=RESOLUTION, device=args.device,
                     num_workers=args.workers, tensorboard=False, progress_bar=None if args.quiet else "tqdm",
-                    checkpoint_interval=10, **({"resume": str(checkpoint)} if action == "resume" else {}))
+                    checkpoint_interval=10, multi_scale=args.multi_scale, **tracking,
+                    **({"resume": str(checkpoint)} if action == "resume" else {}))
         timing["wall_seconds"] = time.time() - started
         steps = timing.get("step_seconds", [])
         warm = steps[2:] if len(steps) > 4 else steps
@@ -494,6 +578,15 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--limit", type=int, help="smoke test: train on this many images per split")
     p.add_argument("--quiet", action="store_true")
+    p.add_argument("--multi-scale", default="per-batch", choices=("per-batch", "off"),
+                   help="per-batch (rfdetr's default): each batch at one of eleven sizes, 320-960; off: always 640")
+    p.add_argument("--log-every", type=int, default=50, help="steps between progress lines")
+    p.add_argument("--keep-mps-cache", action="store_true",
+                   help="do not release cached MPS buffers when the input size changes (to measure the growth)")
+    p.add_argument("--wandb", action="store_true",
+                   help="log metrics to Weights & Biases; a resumed training continues the same W&B run")
+    p.add_argument("--wandb-project", default=WANDB_PROJECT)
+    p.add_argument("--wandb-run", help="W&B run name (default: the output folder's name)")
     p.add_argument("--resume", action="store_true",
                    help="continue from the checkpoint in --output if there is one (same settings as the first run)")
     p.add_argument("--verify-frame", help="an image to run through app/basketball.py after export")
