@@ -254,7 +254,8 @@ The rented-GPU speeds are assumptions for a 33.5 M-parameter DINOv2-S detector a
 - Nothing from Ultralytics goes into them, so the AGPL that covers this repository does not attach to the weights file.
 - The pseudo-labels of the distilled classes are outputs of `ortizeg/basketball-rf-detr-m-640` (Apache-2.0, trained on a CC BY 4.0 dataset). Keep that attribution in `NOTICE.md` and say the new weights were distilled from it.
 - The frames are from NBA broadcasts and public YouTube videos of amateur games. Ballform does not own them; the dataset stays local and is not redistributed. Whether weights trained on such frames can be published is the same open question as for any model trained on footage one does not own: fine for local use, a decision for the owner before publishing them. This is not legal advice.
-- When new weights ship, `NOTICE.md` and the pinned URL and SHA-256 in `app/basketball.py` need updating; neither is changed here.
+- **Published on 2026-12-01, by the owner's decision.** The version 2 weights are released under Apache-2.0 at <https://github.com/ishaanzee/ballform/releases/download/detector-fixed-v2/basketball-rfdetr-fixed-v2.onnx> (SHA-256 `573898cd1f621c82a37c0362f8f0ac7cab316f80a83b9446410e56022de7b60a`). The dataset is still not redistributed.
+- `NOTICE.md` carries the attribution, and the URL and SHA-256 are pinned as `FIXED_MODEL_URL` and `FIXED_MODEL_SHA256` in `app/basketball.py`, next to the shipped detector's, which is unchanged. A later version needs a new release, a new pin and a new line in `NOTICE.md`.
 
 ## rebuild the dataset
 

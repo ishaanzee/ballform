@@ -366,24 +366,121 @@ def _fixed_model(monkeypatch, tmp_path, present=True):
     return path
 
 
+def _fixed_download(monkeypatch, body=b"published weights " * 60_000, fail=None):
+    """The published file served by a fake urlopen, pinned to its own hash; the URLs asked for."""
+    import hashlib
+    import io
+
+    class Response(io.BytesIO):
+        headers = {"Content-Length": str(len(body))}
+
+    asked = []
+
+    def urlopen(url, timeout=None):
+        asked.append(url)
+        if fail:
+            raise fail
+        return Response(body)
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(analyzer, "FIXED_MODEL_SHA256", hashlib.sha256(body).hexdigest())
+    return asked, body
+
+
 def test_fixed_camera_detector_is_chosen_by_profile_mode_file_and_switch(monkeypatch, tmp_path):
     choose = analyzer._job_detector_path
-    path = _fixed_model(monkeypatch, tmp_path, present=False)
-    # Without the file every job runs the shipped detector.
-    assert [choose("one_on_one", camera) for camera in ("courtside", "elevated", "moving")] == [None] * 3
-    path.write_bytes(b"fixed-camera weights")
-    assert choose("one_on_one", "courtside") == choose("one_on_one", "elevated") == path
-    assert choose("one_on_one", "moving") is None
+    path = _fixed_model(monkeypatch, tmp_path)
+    asked, _ = _fixed_download(monkeypatch)
+    assert choose("one_on_one", "courtside") == choose("one_on_one", "elevated") == (path, None)
+    assert choose("one_on_one", "moving") == (None, None)
     # The form modes run on the courtside profile but were not scored with it.
-    assert choose("form", "courtside") is None and choose("form_match", "courtside") is None
+    assert choose("form", "courtside") == choose("form_match", "courtside") == (None, None)
     monkeypatch.setenv("BALLFORM_FIXED_BALL_MODEL", "0")
-    assert choose("one_on_one", "courtside") is None and choose("one_on_one", "elevated") is None
+    assert choose("one_on_one", "courtside") == choose("one_on_one", "elevated") == (None, None)
     monkeypatch.setenv("BALLFORM_FIXED_BALL_MODEL", "1")
-    assert choose("one_on_one", "courtside") == path
-    # A folder of that name is not a model.
+    assert choose("one_on_one", "courtside") == (path, None)
+    # A folder of that name is not a model, and is not replaced by a download.
     path.unlink()
     path.mkdir()
-    assert choose("one_on_one", "courtside") is None
+    assert choose("one_on_one", "courtside") == (None, f"{path.name} is not a file")
+    assert asked == []
+
+
+def test_a_present_fixed_camera_detector_is_used_without_a_download(monkeypatch, tmp_path):
+    path = _fixed_model(monkeypatch, tmp_path, present=False)
+    asked, body = _fixed_download(monkeypatch)
+    # The published file: its hash is the pin.
+    path.write_bytes(body)
+    assert analyzer._job_detector_path("one_on_one", "courtside") == (path, None)
+    assert analyzer._model_sha256(path) == analyzer.FIXED_MODEL_SHA256
+    # Another file at that path (a newer retrain) is used as it is, not replaced.
+    path.write_bytes(b"a newer retrain")
+    assert analyzer._job_detector_path("one_on_one", "elevated") == (path, None)
+    assert path.read_bytes() == b"a newer retrain" and asked == []
+
+
+def test_an_absent_fixed_camera_detector_is_downloaded_by_a_fixed_camera_game_only(monkeypatch, tmp_path):
+    path = _fixed_model(monkeypatch, tmp_path, present=False)
+    asked, body = _fixed_download(monkeypatch)
+    choose = analyzer._job_detector_path
+    # Broadcast footage, the form modes, the switch and the override never fetch it.
+    assert choose("one_on_one", "moving") == choose("form", "courtside") == choose("form_match", "elevated") == (None, None)
+    monkeypatch.setenv("BALLFORM_FIXED_BALL_MODEL", "0")
+    assert choose("one_on_one", "courtside") == (None, None)
+    monkeypatch.delenv("BALLFORM_FIXED_BALL_MODEL")
+    monkeypatch.setenv("BALLFORM_BALL_MODEL", str(tmp_path / "other.onnx"))
+    assert choose("one_on_one", "courtside") == (None, None)
+    monkeypatch.delenv("BALLFORM_BALL_MODEL")
+    assert asked == [] and not path.exists()
+    assert choose("one_on_one", "courtside") == (path, None)
+    assert asked == [analyzer.FIXED_MODEL_URL] and path.read_bytes() == body
+    # The next job finds the file.
+    assert choose("one_on_one", "elevated") == (path, None) and len(asked) == 1
+
+
+def test_a_failed_fixed_camera_detector_download_leaves_the_shipped_detector(monkeypatch, tmp_path):
+    path = _fixed_model(monkeypatch, tmp_path, present=False)
+    _fixed_download(monkeypatch, fail=OSError("no route to host"))
+    chosen, reason = analyzer._job_detector_path("one_on_one", "courtside")
+    assert chosen is None and reason == "Fixed-camera detector download failed: OSError: no route to host"
+    # A download that is not the pinned file is refused and nothing is left behind.
+    _fixed_download(monkeypatch)
+    monkeypatch.setattr(analyzer, "FIXED_MODEL_SHA256", "0" * 64)
+    chosen, reason = analyzer._job_detector_path("one_on_one", "courtside")
+    assert chosen is None and "failed validation" in reason
+    assert list(path.parent.iterdir()) == []
+
+
+def test_a_model_download_follows_a_link_to_a_missing_file(monkeypatch, tmp_path):
+    shared = tmp_path / "shared" / analyzer.FIXED_MODEL_FILENAME
+    shared.parent.mkdir()
+    link = _fixed_model(monkeypatch, tmp_path, present=False)
+    link.symlink_to(shared)
+    _, body = _fixed_download(monkeypatch)
+    assert analyzer._job_detector_path("one_on_one", "courtside") == (link, None)
+    assert link.is_symlink() and shared.read_bytes() == body
+
+
+def test_preload_does_not_fetch_the_fixed_camera_detector(monkeypatch, tmp_path):
+    _fixed_model(monkeypatch, tmp_path, present=False)
+    asked, _ = _fixed_download(monkeypatch)
+    monkeypatch.delenv("BALLFORM_YOLO_MODEL", raising=False)
+
+    class Model:
+        backend = "cpu"
+
+        def infer(self, *args, **kwargs):
+            pass
+
+        def detect(self, frame):
+            pass
+
+    monkeypatch.setattr(analyzer, "_game_pose_model", lambda name, loaded=None: ("pose.pt", Model(), None))
+    monkeypatch.setattr(analyzer, "_ensure_model", lambda path, url, sha256=None: asked.append(url) or path)
+    monkeypatch.setattr(analyzer, "BasketballDetector", lambda path, backend, compute_units: Model())
+    monkeypatch.setattr(analyzer, "_MODELS", {})
+    analyzer.preload_game_models()
+    assert asked == [analyzer.MODEL_URL]
 
 
 def test_detector_sessions_are_kept_per_file_and_the_override_wins(monkeypatch, tmp_path):

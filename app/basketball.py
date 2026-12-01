@@ -13,6 +13,11 @@ import numpy as np
 MODEL_FILENAME = "basketball-rfdetr.onnx"
 MODEL_URL = "https://huggingface.co/ortizeg/basketball-rf-detr-m-640/resolve/ffc7d08a5b8ee950681d922b3b1d13ef1fe66870/rfdetr_m_640.onnx"
 MODEL_SHA256 = "708789b50c42b5265cced64276a8beb1b7f294d324f954d359fd8a2d01f5a939"
+# The detector retrained for fixed cameras (docs/detector-finetune.md, version 2), in the same
+# schema: fetched by the first courtside or elevated game job (app/analyzer.py, _job_detector_path).
+FIXED_MODEL_FILENAME = "basketball-rfdetr-fixed.onnx"
+FIXED_MODEL_URL = "https://github.com/ishaanzee/ballform/releases/download/detector-fixed-v2/basketball-rfdetr-fixed-v2.onnx"
+FIXED_MODEL_SHA256 = "573898cd1f621c82a37c0362f8f0ac7cab316f80a83b9446410e56022de7b60a"
 # Export retains Roboflow COCO category IDs, with unused supercategory zero.
 BALL_CLASSES = {1, 2}
 PLAYER_CLASSES = {4, 5, 6, 7, 8}

@@ -40,7 +40,8 @@ from app.tracking import BallHandlerTracker, HandlerDecision, PoseTracker, jerse
 from app.rim import (box_iou, detect_fixed_rim, fixed_hoop_candidates, rim_candidates, track_detected_rims,
                      track_marked_rim, xywh)
 from app.vision import COURT_PROFILES, CutDetector, camera_profile, regions, validate_court
-from app.basketball import BasketballDetector, MODEL_FILENAME, MODEL_URL, MODEL_SHA256, PLAYER_CLASSES
+from app.basketball import (BasketballDetector, FIXED_MODEL_FILENAME, FIXED_MODEL_SHA256, FIXED_MODEL_URL,
+                            MODEL_FILENAME, MODEL_URL, MODEL_SHA256, PLAYER_CLASSES)
 from app.ball_flight import add_flight_metrics
 from app.camera_tilt import camera_tilt
 from app.ball_select import (CandidateCourtVision, StaticBallFilter, candidates_from as ball_candidates_from,
@@ -110,8 +111,11 @@ def _ensure_model(path: Path, url: str, sha256: str | None = None) -> Path:
         return True
     if valid(path):
         return path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(".download")
+    # A link to a file that is not there (a models folder shared between checkouts): the download
+    # goes where the link points, so the link is kept.
+    destination = path.resolve() if path.is_symlink() else path
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_suffix(".download")
     # A timeout so a stalled transfer fails instead of holding ANALYSIS_LOCK forever.
     with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as target:
         shutil.copyfileobj(response, target)
@@ -119,7 +123,7 @@ def _ensure_model(path: Path, url: str, sha256: str | None = None) -> Path:
     if partial.stat().st_size < expected or not valid(partial):
         partial.unlink(missing_ok=True)
         raise ValueError(f"Model download failed validation: {path.name}")
-    partial.replace(path)
+    partial.replace(destination)
     return path
 
 
@@ -192,43 +196,60 @@ def _game_pose_model(name: str, loaded: list[str] | None = None
         return path, torch_pose, reason
 
 
-# A detector retrained for fixed cameras (docs/detector-finetune.md), in the shipped schema. A local
-# file only: its weights are not published, so there is no download and no hash to check. When it
-# is present, game mode on a courtside or elevated camera runs it; broadcast (moving) footage,
-# where it scored below the shipped detector, and the form modes, which were not scored with it,
-# never do (docs/cameras-and-clips.md).
-FIXED_MODEL_FILENAME = "basketball-rfdetr-fixed.onnx"
+# A detector retrained for fixed cameras (docs/detector-finetune.md), in the shipped schema. Game
+# mode on a courtside or elevated camera runs it; broadcast (moving) footage, where it scored below
+# the shipped detector, and the form modes, which were not scored with it, never do
+# (docs/cameras-and-clips.md). The published weights (FIXED_MODEL_URL) are fetched by the first
+# such job, never at startup.
+def _job_detector_path(mode: str, profile: str) -> tuple[Path | None, str | None]:
+    """The detector file a job runs instead of the shipped one (None for the shipped one), and why
+    the fixed-camera detector is not used by a job that would otherwise run it.
 
-
-def _job_detector_path(mode: str, profile: str) -> Path | None:
-    """The detector file a job runs instead of the shipped one, or None for the shipped one.
-
-    BALLFORM_FIXED_BALL_MODEL=0 turns the fixed-camera detector off. BALLFORM_BALL_MODEL, which
-    names a file for every job, is applied in _basketball_detector and wins over this.
+    A file already at models/FIXED_MODEL_FILENAME is used as it is, whatever its hash, so a newer
+    retrain can be dropped in; the result says which it was (vision.fixed_ball_model) and records
+    its hash. Only an absent file is downloaded, and that download must match FIXED_MODEL_SHA256.
+    When it fails (offline, wrong hash) the job runs the shipped detector and the reason is
+    returned. BALLFORM_FIXED_BALL_MODEL=0 turns the fixed-camera detector off. BALLFORM_BALL_MODEL,
+    which names a file for every job, is applied in _basketball_detector and wins over this.
     """
     if mode != "one_on_one" or profile not in COURT_PROFILES:
-        return None
-    if os.environ.get("BALLFORM_FIXED_BALL_MODEL", "1") == "0":
-        return None
+        return None, None
+    if os.environ.get("BALLFORM_FIXED_BALL_MODEL", "1") == "0" or os.environ.get("BALLFORM_BALL_MODEL"):
+        return None, None
     path = ROOT / "models" / FIXED_MODEL_FILENAME
-    return path if path.is_file() else None
+    if path.is_file():
+        return path, None
+    if path.exists():
+        return None, f"{path.name} is not a file"
+    try:
+        return _ensure_model(path, FIXED_MODEL_URL, FIXED_MODEL_SHA256), None
+    except Exception as exc:
+        reason = f"Fixed-camera detector download failed: {type(exc).__name__}: {exc}"
+        logging.warning("%s; using the shipped detector", reason)
+        return None, reason
 
 
 _MODEL_DIGESTS: dict[str, tuple[int, int, str]] = {}
 
 
-def _model_digest(path: str | Path) -> str | None:
-    """First 12 hex digits of the file's SHA-256 (hashed again only when the file changes)."""
+def _model_sha256(path: str | Path) -> str | None:
+    """The file's SHA-256 (hashed again only when the file changes)."""
     try:
         stat = Path(path).stat()
         cached = _MODEL_DIGESTS.get(str(path))
         if cached is None or cached[:2] != (stat.st_size, stat.st_mtime_ns):
             with Path(path).open("rb") as stream:
-                cached = (stat.st_size, stat.st_mtime_ns, hashlib.file_digest(stream, "sha256").hexdigest()[:12])
+                cached = (stat.st_size, stat.st_mtime_ns, hashlib.file_digest(stream, "sha256").hexdigest())
             _MODEL_DIGESTS[str(path)] = cached
         return cached[2]
     except OSError:
         return None
+
+
+def _model_digest(path: str | Path) -> str | None:
+    """First 12 hex digits of the file's SHA-256."""
+    digest = _model_sha256(path)
+    return digest and digest[:12]
 
 
 def _basketball_detector(role: str, loaded: list[str] | None = None, backend: str | None = None,
@@ -1366,7 +1387,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     configured_ball_model = os.environ.get("BALLFORM_YOLO_MODEL")
     ball_model = ball_detector_fallback = None
     # One detector file for every session of the job (full frame, crops, prefetch, hoop search).
-    detector_path = _job_detector_path(mode, profile)
+    detector_path, fixed_detector_fallback = (None, None) if configured_ball_model else _job_detector_path(mode, profile)
     if not configured_ball_model:
         # Form mode reads the ball and the rim from the basketball-trained detector too. The
         # generic COCO sports-ball class it used before lost the ball in flight on gym
@@ -1851,6 +1872,11 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                    "pose_model_requested": pose_model if game_mode else None,
                    "pose_model_choice": pose_model if game_mode else None,
                    "ball_model": Path(ball_model_path).name, "ball_model_sha256": _model_digest(ball_model_path),
+                   # The fixed-camera detector, when the job ran it: "published" (the pinned
+                   # download) or "local" (another file at that path). Otherwise why it did not.
+                   "fixed_ball_model": None if detector_path is None or os.environ.get("BALLFORM_BALL_MODEL") else (
+                       "published" if _model_sha256(ball_model_path) == FIXED_MODEL_SHA256 else "local"),
+                   "fixed_ball_model_fallback": fixed_detector_fallback,
                    "device": device,
                    "ball_device": ({"coreml": f"coreml_{ball_model.compute_units}_requested", "mlx": "gpu_mlx_metal"}.get(ball_model.backend, "cpu"))
                    if isinstance(ball_model, BasketballDetector) else device,

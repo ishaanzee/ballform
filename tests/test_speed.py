@@ -409,15 +409,26 @@ def test_a_fixed_camera_game_runs_every_detector_session_on_the_fixed_model(monk
     def run(camera, mode="one_on_one"):
         asked.clear()
         vision = analyzer.analyze_video(clip, tmp_path, None, mode=mode, camera=camera)["vision"]
+        report.append((vision["fixed_ball_model"], vision["fixed_ball_model_fallback"]))
         return vision["ball_model"], vision["ball_model_sha256"], {path for _, path in asked}, {role for role, _ in asked}
 
+    report = []
     digest = hashlib.sha256(b"fixed-camera weights").hexdigest()[:12]
     for camera in ("courtside", "elevated"):
         assert run(camera) == ("basketball-rfdetr-fixed.onnx", digest, {fixed}, {"ball", "prefetch"})
+        # A file that is not the pinned download is run as a local model.
+        assert report[-1] == ("local", None)
+    monkeypatch.setattr(analyzer, "FIXED_MODEL_SHA256", hashlib.sha256(b"fixed-camera weights").hexdigest())
+    assert run("courtside")[0] == "basketball-rfdetr-fixed.onnx" and report[-1] == ("published", None)
     # Broadcast footage keeps the shipped detector (absent here, so no digest), as does everything with the switch off.
     assert run("moving") == ("basketball-rfdetr.onnx", None, {None}, {"ball", "prefetch"})
     monkeypatch.setenv("BALLFORM_FIXED_BALL_MODEL", "0")
     assert run("courtside")[:3] == ("basketball-rfdetr.onnx", None, {None})
+    assert report[-2:] == [(None, None), (None, None)]
     monkeypatch.delenv("BALLFORM_FIXED_BALL_MODEL")
+    # Without the file it is downloaded; when that fails (tests/conftest.py refuses it) the job
+    # still runs, on the shipped detector, and says why.
     fixed.unlink()
     assert run("elevated")[:3] == ("basketball-rfdetr.onnx", None, {None})
+    assert report[-1] == (None, "Fixed-camera detector download failed: OSError: tests do not download the fixed-camera detector")
+    assert not fixed.exists()

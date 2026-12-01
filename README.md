@@ -39,7 +39,7 @@ uv sync --extra dev --python 3.12
 uv run uvicorn app.main:app --reload
 ```
 
-Open <http://127.0.0.1:8000>. The first run downloads the pose and detection weights into `models/`. `ffmpeg` is worth installing for clean H.264 review videos; on a Mac it uses the hardware encoder.
+Open <http://127.0.0.1:8000>. The first run downloads the pose and detection weights into `models/`. The first game analysis on a fixed camera (courtside or elevated) also downloads a detector retrained for fixed cameras (121 MB, checked against a pinned SHA-256); if that fails, the analysis runs on the standard detector and its result says so ([details](docs/cameras-and-clips.md#a-detector-for-fixed-cameras)). `ffmpeg` is worth installing for clean H.264 review videos; on a Mac it uses the hardware encoder.
 
 ### faster on Apple silicon (optional)
 
