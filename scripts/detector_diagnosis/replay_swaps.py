@@ -13,6 +13,10 @@ B (shipped detector). Parts added come from the other arm:
   netballs the other arm's ball-sized balls at the net on frames where this arm has no ball there
   rims     per-frame rim boxes, the net-motion rim and the net motion measured there
 Parts removed (B only): bibev, bibballs.
+Parts removed (either base), a per-model score cut applied after the fact: ballsNN drops the chosen
+balls under 0.NN, bibNN the ball-in-basket events under 0.NN, rimsNN the per-frame rim boxes under 0.NN
+(N-balls60 = the retrained run with a 0.6 ball cut). The tracker ran before the cut, so this is an
+approximation of a real threshold.
 Each variant writes OUT/<variant>.json: shots per job, as result.json holds them.
 """
 from __future__ import annotations
@@ -143,7 +147,19 @@ def build(variant: str, job: str) -> dict:
         else:
             raise ValueError(part)
     for part in removes:
-        if part == "bibev":
+        cut = float("." + part[-2:]) if part[-2:].isdigit() else None
+        if cut is not None and part[:-2] == "balls":
+            inputs["balls"] = [b for b in inputs["balls"] if b.confidence >= cut]
+            for f in frames:
+                if f.get("ball") is not None and f["ball"].confidence < cut:
+                    f["ball"] = None
+        elif cut is not None and part[:-2] == "bib":
+            for f in frames:
+                f["events"] = [e for e in f["events"] if e[0] != "ball_in_basket" or e[1] >= cut]
+        elif cut is not None and part[:-2] == "rims":
+            for f in frames:
+                f["rims"] = [r for r in f.get("rims") or [] if r[0] >= cut]
+        elif part == "bibev":
             for f in frames:
                 f["events"] = [e for e in f["events"] if e[0] != "ball_in_basket"]
         elif part == "bibballs":
