@@ -26,8 +26,10 @@ from pathlib import Path
 
 MAIN = Path("/Users/ishaanmehta/Documents/ballform")
 ARMS = MAIN / "eval" / "staging" / "speed" / "detector-precision"
-RUNS = {"B": ARMS / "fp32-main" / "runs", "N": ARMS / "epoch10-model" / "runs"}
-OUT = MAIN / "eval" / "staging" / "detector-diagnosis" / "replays"
+# DIAGNOSIS_NEW_ARM / DIAGNOSIS_OUT pick another retrained arm and another output folder (third round:
+# v2-model into eval/staging/detector-diagnosis-v2).
+RUNS = {"B": ARMS / "fp32-main" / "runs", "N": ARMS / os.environ.get("DIAGNOSIS_NEW_ARM", "epoch10-model") / "runs"}
+OUT = Path(os.environ.get("DIAGNOSIS_OUT", MAIN / "eval" / "staging" / "detector-diagnosis")) / "replays"
 JOBS = MAIN / "data" / "jobs"
 LABELS = MAIN / "eval" / "labels.csv"
 ROLE_EVENTS = {"jump_shot", "layup_dunk", "shot_block"}
