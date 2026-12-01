@@ -192,12 +192,52 @@ def _game_pose_model(name: str, loaded: list[str] | None = None
         return path, torch_pose, reason
 
 
-def _basketball_detector(role: str, loaded: list[str] | None = None,
-                         backend: str | None = None) -> tuple[str, BasketballDetector]:
+# A detector retrained for fixed cameras (docs/detector-finetune.md), in the shipped schema. A local
+# file only: its weights are not published, so there is no download and no hash to check. When it
+# is present, game mode on a courtside or elevated camera runs it; broadcast (moving) footage,
+# where it scored below the shipped detector, and the form modes, which were not scored with it,
+# never do (docs/cameras-and-clips.md).
+FIXED_MODEL_FILENAME = "basketball-rfdetr-fixed.onnx"
+
+
+def _job_detector_path(mode: str, profile: str) -> Path | None:
+    """The detector file a job runs instead of the shipped one, or None for the shipped one.
+
+    BALLFORM_FIXED_BALL_MODEL=0 turns the fixed-camera detector off. BALLFORM_BALL_MODEL, which
+    names a file for every job, is applied in _basketball_detector and wins over this.
+    """
+    if mode != "one_on_one" or profile not in COURT_PROFILES:
+        return None
+    if os.environ.get("BALLFORM_FIXED_BALL_MODEL", "1") == "0":
+        return None
+    path = ROOT / "models" / FIXED_MODEL_FILENAME
+    return path if path.is_file() else None
+
+
+_MODEL_DIGESTS: dict[str, tuple[int, int, str]] = {}
+
+
+def _model_digest(path: str | Path) -> str | None:
+    """First 12 hex digits of the file's SHA-256 (hashed again only when the file changes)."""
+    try:
+        stat = Path(path).stat()
+        cached = _MODEL_DIGESTS.get(str(path))
+        if cached is None or cached[:2] != (stat.st_size, stat.st_mtime_ns):
+            with Path(path).open("rb") as stream:
+                cached = (stat.st_size, stat.st_mtime_ns, hashlib.file_digest(stream, "sha256").hexdigest()[:12])
+            _MODEL_DIGESTS[str(path)] = cached
+        return cached[2]
+    except OSError:
+        return None
+
+
+def _basketball_detector(role: str, loaded: list[str] | None = None, backend: str | None = None,
+                         path: Path | None = None) -> tuple[str, BasketballDetector]:
+    """A detector session, cached per file: ``path`` (_job_detector_path) or the shipped model."""
     # BALLFORM_BALL_MODEL: another export in the same schema (a retrained detector being scored); no download, no hash.
     override = os.environ.get("BALLFORM_BALL_MODEL")
     path = str(Path(override).expanduser()) if override else str(
-        _ensure_model(ROOT / "models" / MODEL_FILENAME, MODEL_URL, MODEL_SHA256))
+        path or _ensure_model(ROOT / "models" / MODEL_FILENAME, MODEL_URL, MODEL_SHA256))
     backend = backend or os.environ.get("BALLFORM_BALL_BACKEND", "auto")
     units = os.environ.get("BALLFORM_COREML_UNITS", "CPUAndGPU")
     # "ball" and "prefetch" are separate sessions because they run concurrently.
@@ -232,7 +272,9 @@ def _form_detectors() -> str:
 
 
 def preload_game_models(pose_model: str = "yolo26s-pose") -> list[str]:
-    """Load and warm the default game-mode models before the first job arrives."""
+    """Load and warm the default game-mode models before the first job arrives.
+
+    The fixed-camera detector (FIXED_MODEL_FILENAME) is loaded by the first job that uses it."""
     loaded: list[str] = []
     device = _device()
     _, pose, _ = _game_pose_model(pose_model, loaded)
@@ -1323,13 +1365,15 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         report(.04, f"Pose model loaded: {Path(game_pose_path).name}")
     configured_ball_model = os.environ.get("BALLFORM_YOLO_MODEL")
     ball_model = ball_detector_fallback = None
+    # One detector file for every session of the job (full frame, crops, prefetch, hoop search).
+    detector_path = _job_detector_path(mode, profile)
     if not configured_ball_model:
         # Form mode reads the ball and the rim from the basketball-trained detector too. The
         # generic COCO sports-ball class it used before lost the ball in flight on gym
         # footage (docs/form-validation.md); it remains the fallback when the detector
         # cannot be loaded, and what BALLFORM_YOLO_MODEL selects.
         try:
-            ball_model_path, ball_model = _basketball_detector("ball", loaded_models)
+            ball_model_path, ball_model = _basketball_detector("ball", loaded_models, path=detector_path)
         except Exception as exc:
             if game_mode:
                 raise
@@ -1356,7 +1400,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             # A second session (the one game mode prefetches with) reads the frame after next:
             # one session leaves the GPU idle while its call is on the CPU.
             try:
-                form_detectors.append(_basketball_detector("prefetch", loaded_models, backend=ball_model.backend)[1])
+                form_detectors.append(_basketball_detector("prefetch", loaded_models, backend=ball_model.backend, path=detector_path)[1])
                 pipeline_depth = 3
             except Exception as exc:
                 if sessions == "2":
@@ -1371,7 +1415,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         try:
             # A second session is owned by the prefetch worker; the first session
             # remains available for side crops on the current frame.
-            _, prefetch_detector = _basketball_detector("prefetch", loaded_models, backend=ball_model.backend)
+            _, prefetch_detector = _basketball_detector("prefetch", loaded_models, backend=ball_model.backend, path=detector_path)
         except Exception as exc:
             if pipeline_request in {"2", "3"}:
                 raise
@@ -1469,7 +1513,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     elif not auto_rim and not game_mode and rim is None:
         report(.06, "Looking for the rim")
         try:
-            rim = detect_fixed_rim(input_path, _basketball_detector("ball", loaded_models)[1])
+            rim = detect_fixed_rim(input_path, _basketball_detector("ball", loaded_models, path=detector_path)[1])
         except Exception as exc:  # The rim is optional; analysis continues without outcomes.
             rim_detection_error = f"{type(exc).__name__}: {exc}"
             logging.warning("Rim detection failed for %s; continuing without make/miss", input_path, exc_info=True)
@@ -1477,7 +1521,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         report(.06, "Looking for the hoop")
         try:
             fallback_rims, rim_tile_search = (form_memo.hoop_search if form_memo else fixed_hoop_candidates)(
-                input_path, _basketball_detector("ball", loaded_models)[1])
+                input_path, _basketball_detector("ball", loaded_models, path=detector_path)[1])
         except Exception as exc:  # Per-frame detection still runs without it.
             rim_detection_error = f"{type(exc).__name__}: {exc}"
             logging.warning("Hoop search failed for %s; relying on per-frame detection", input_path, exc_info=True)
@@ -1806,7 +1850,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         "vision": {"pose_model": Path(game_pose_path).name if game_pose_path else pose_path.name,
                    "pose_model_requested": pose_model if game_mode else None,
                    "pose_model_choice": pose_model if game_mode else None,
-                   "ball_model": Path(ball_model_path).name, "device": device,
+                   "ball_model": Path(ball_model_path).name, "ball_model_sha256": _model_digest(ball_model_path),
+                   "device": device,
                    "ball_device": ({"coreml": f"coreml_{ball_model.compute_units}_requested", "mlx": "gpu_mlx_metal"}.get(ball_model.backend, "cpu"))
                    if isinstance(ball_model, BasketballDetector) else device,
                    "ball_backend": ball_model.backend if isinstance(ball_model, BasketballDetector) else "ultralytics",

@@ -352,3 +352,95 @@ def test_pose_window_surrounds_the_shooter_and_stays_put():
     assert _pose_window((.0, .0, .2, 1.), None, 1000, 1000) == pytest.approx((0, 0, 270, 1000), abs=1)
     # A much smaller player in the old window (the shooter walked away) gets a window of their own.
     assert _pose_window((.42, .40, .46, .60), window, 1000, 1000) != window
+
+
+def _fixed_model(monkeypatch, tmp_path, present=True):
+    """A models folder of its own, with or without the fixed-camera detector file."""
+    monkeypatch.setattr(analyzer, "ROOT", tmp_path)
+    for name in ("BALLFORM_FIXED_BALL_MODEL", "BALLFORM_BALL_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    path = tmp_path / "models" / analyzer.FIXED_MODEL_FILENAME
+    path.parent.mkdir(exist_ok=True)
+    if present:
+        path.write_bytes(b"fixed-camera weights")
+    return path
+
+
+def test_fixed_camera_detector_is_chosen_by_profile_mode_file_and_switch(monkeypatch, tmp_path):
+    choose = analyzer._job_detector_path
+    path = _fixed_model(monkeypatch, tmp_path, present=False)
+    # Without the file every job runs the shipped detector.
+    assert [choose("one_on_one", camera) for camera in ("courtside", "elevated", "moving")] == [None] * 3
+    path.write_bytes(b"fixed-camera weights")
+    assert choose("one_on_one", "courtside") == choose("one_on_one", "elevated") == path
+    assert choose("one_on_one", "moving") is None
+    # The form modes run on the courtside profile but were not scored with it.
+    assert choose("form", "courtside") is None and choose("form_match", "courtside") is None
+    monkeypatch.setenv("BALLFORM_FIXED_BALL_MODEL", "0")
+    assert choose("one_on_one", "courtside") is None and choose("one_on_one", "elevated") is None
+    monkeypatch.setenv("BALLFORM_FIXED_BALL_MODEL", "1")
+    assert choose("one_on_one", "courtside") == path
+    # A folder of that name is not a model.
+    path.unlink()
+    path.mkdir()
+    assert choose("one_on_one", "courtside") is None
+
+
+def test_detector_sessions_are_kept_per_file_and_the_override_wins(monkeypatch, tmp_path):
+    fixed = _fixed_model(monkeypatch, tmp_path)
+    shipped = tmp_path / "models" / analyzer.MODEL_FILENAME
+    monkeypatch.setattr(analyzer, "_MODELS", {})
+    monkeypatch.setattr(analyzer, "_ensure_model", lambda path, url, sha256=None: path)
+    built = []
+
+    class Session:
+        def __init__(self, path, backend, compute_units):
+            self.path = path
+            built.append(path)
+
+    monkeypatch.setattr(analyzer, "BasketballDetector", Session)
+    loaded = []
+    assert analyzer._basketball_detector("ball", loaded)[0] == str(shipped)
+    assert analyzer._basketball_detector("ball", loaded, path=fixed)[0] == str(fixed)
+    assert analyzer._basketball_detector("prefetch", loaded, path=fixed)[1].path == str(fixed)
+    # A server that sees both kinds of footage holds both; neither is loaded twice.
+    assert analyzer._basketball_detector("ball")[1].path == str(shipped)
+    assert analyzer._basketball_detector("ball", path=fixed)[1].path == str(fixed)
+    assert built == [str(shipped), str(fixed), str(fixed)] and loaded == ["ball", "ball", "prefetch"]
+
+    other = tmp_path / "other.onnx"
+    monkeypatch.setenv("BALLFORM_BALL_MODEL", str(other))
+    assert analyzer._basketball_detector("ball", path=fixed)[0] == str(other)
+    assert analyzer._basketball_detector("ball")[0] == str(other)
+
+
+def test_preload_does_not_load_the_fixed_camera_detector(monkeypatch, tmp_path):
+    _fixed_model(monkeypatch, tmp_path)
+    monkeypatch.delenv("BALLFORM_YOLO_MODEL", raising=False)
+    monkeypatch.setenv("BALLFORM_FRAME_PIPELINE", "2")
+    asked = []
+
+    class Model:
+        backend = "cpu"
+
+        def infer(self, *args, **kwargs):
+            pass
+
+        def detect(self, frame):
+            pass
+
+    monkeypatch.setattr(analyzer, "_game_pose_model", lambda name, loaded=None: ("pose.pt", Model(), None))
+    monkeypatch.setattr(analyzer, "_basketball_detector",
+                        lambda role, loaded=None, backend=None, path=None: asked.append((role, path)) or ("d.onnx", Model()))
+    analyzer.preload_game_models()
+    assert asked == [("ball", None), ("prefetch", None)]
+
+
+def test_model_digest_is_the_start_of_the_sha256_and_follows_the_file(tmp_path):
+    import hashlib
+    path = tmp_path / "model.onnx"
+    path.write_bytes(b"one")
+    assert analyzer._model_digest(path) == hashlib.sha256(b"one").hexdigest()[:12]
+    path.write_bytes(b"three")
+    assert analyzer._model_digest(str(path)) == hashlib.sha256(b"three").hexdigest()[:12]
+    assert analyzer._model_digest(tmp_path / "absent.onnx") is None

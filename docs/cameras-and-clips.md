@@ -49,6 +49,24 @@ The blind fixed-camera set (`eval/fixed-holdout.csv` as it stood on 2026-11-27: 
 
 So both parts carry over to unseen footage (three shots from the crops, four more from the filter), and unseen fixed-camera footage is far harder than the dev clips suggest: 40% of shots found against 89%. The intervals are wide (19 of 48 is 27–54%), and with summaries only the changes cannot be paired shot by shot.
 
+### a detector for fixed cameras (optional local file)
+
+If `models/basketball-rfdetr-fixed.onnx` exists, game mode on the `courtside` and `elevated` profiles runs it in place of the shipped `models/basketball-rfdetr.onnx`, for every detector session of the job: the full frame, the side crops, the source-resolution crops, the hoop search and the prefetch session. The `moving` profile always runs the shipped detector, and so do form mode and the free-throw match, which were not scored with the other one. Without the file nothing changes. `BALLFORM_FIXED_BALL_MODEL=0` turns the choice off; `BALLFORM_BALL_MODEL=<path>` still names one file for every job and wins over both.
+
+The file is the second retrained RF-DETR-M (`docs/detector-finetune.md`, version 2), an export in the shipped input and output schema. Its weights are not published, so there is no download and no hash check: copy the export to that path by hand. `models/` is not in git. Sessions are kept per file, so a server that sees both kinds of footage holds both detectors; the fixed one is loaded by the first fixed-camera game job, not at startup, in the analysis process or in the server with `BALLFORM_ANALYSIS_PROCESS=0`. Each result names the detector it ran under `vision.ball_model`, with the first 12 hex digits of the file's SHA-256 under `vision.ball_model_sha256`.
+
+Why per profile. The blind fixed-camera set (`eval/fixed-holdout.csv`, 156 clips, 155 shots, 13 videos), each detector scored once, summary only (shipped on 2026-11-29, version 2 on 2026-11-30):
+
+| 155 shots | shipped | version 2 |
+|---|---|---|
+| shots found | 60 | 69 |
+| found and outcome right | 18 | 44 |
+| false shots | 13 | 5 |
+| make/miss right, of those called | 18 of 24 | 44 of 48 |
+| shot type right | 28 of 52 | 37 of 61 |
+
+On the broadcast dev set (`eval/labels.csv`, 484 shots) the same file is behind the shipped detector: shots found 430 → 413, found and called right 414 → 379, false shots 40 → 53. So it is never used for `moving`. With summaries only, the fixed-camera changes cannot be paired shot by shot, and each side is a single run.
+
 `Pickup / elevated wide view` is for a fixed, wide, elevated camera. It tracks players and the ball, and reports make/miss when the rim is detected or marked.
 
 `Moving broadcast + tracked rim` is the profile for NBA and other broadcast footage, meaning a continuous pan or moderate zoom. The detected rim follows the hoop through pans, zooms and cuts. It can score the rim crossing, use net motion as supporting evidence, and place the green make pulse over the moving hoop. If you mark the rim instead, a local CSRT tracker follows your box forward and backward from that frame; a hard cut, a lost track or an implausible jump then ends outcome scoring rather than producing a confident-looking lie.

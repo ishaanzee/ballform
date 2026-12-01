@@ -351,7 +351,7 @@ def _scripted_analyzer(monkeypatch, shooting_frames):
     Scripted.seen = []
     monkeypatch.setattr(analyzer, "_game_pose_model",
                         lambda name, loaded=None: ("yolo26s-pose.pt", SimpleNamespace(backend="torch"), None))
-    monkeypatch.setattr(analyzer, "_basketball_detector", lambda role, loaded=None, backend=None: ("d.onnx", NoDetector()))
+    monkeypatch.setattr(analyzer, "_basketball_detector", lambda role, loaded=None, backend=None, path=None: ("d.onnx", NoDetector()))
     monkeypatch.setattr(analyzer, "CandidateCourtVision", Scripted)
     monkeypatch.setattr(analyzer, "_render_review_video", lambda *args, **kwargs: "none")
     return analyzer, Scripted
@@ -382,3 +382,42 @@ def test_a_faster_setting_analyzes_every_frame_around_a_shot_and_fewer_otherwise
         analyzer.analyze_video(clip, tmp_path, None, mode="one_on_one", camera="moving", speed="ludicrous")
     assert analyzer.analyze_video(clip, tmp_path, None, mode="one_on_one", camera="moving",
                                   speed="balanced")["video"]["analyzed_fps"] == 30.
+
+
+def test_a_fixed_camera_game_runs_every_detector_session_on_the_fixed_model(monkeypatch, tmp_path):
+    import hashlib
+    for name in ("BALLFORM_SPEED", "BALLFORM_SPEED_LEVERS", "BALLFORM_FIXED_BALL_MODEL", "BALLFORM_BALL_MODEL",
+                 "BALLFORM_YOLO_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    # Two-frame inference, so the job also asks for the prefetch session.
+    monkeypatch.setenv("BALLFORM_FRAME_PIPELINE", "2")
+    analyzer, _ = _scripted_analyzer(monkeypatch, shooting_frames=())
+    detector = analyzer._basketball_detector("ball")[1]
+    monkeypatch.setattr(analyzer, "ROOT", tmp_path)
+    fixed = tmp_path / "models" / analyzer.FIXED_MODEL_FILENAME
+    fixed.parent.mkdir()
+    fixed.write_bytes(b"fixed-camera weights")
+    asked = []
+
+    def sessions(role, loaded=None, backend=None, path=None):
+        asked.append((role, path))
+        return str(path or tmp_path / "models" / "basketball-rfdetr.onnx"), detector
+
+    monkeypatch.setattr(analyzer, "_basketball_detector", sessions)
+    clip = _clip(tmp_path / "clip.mp4", frames=30)
+
+    def run(camera, mode="one_on_one"):
+        asked.clear()
+        vision = analyzer.analyze_video(clip, tmp_path, None, mode=mode, camera=camera)["vision"]
+        return vision["ball_model"], vision["ball_model_sha256"], {path for _, path in asked}, {role for role, _ in asked}
+
+    digest = hashlib.sha256(b"fixed-camera weights").hexdigest()[:12]
+    for camera in ("courtside", "elevated"):
+        assert run(camera) == ("basketball-rfdetr-fixed.onnx", digest, {fixed}, {"ball", "prefetch"})
+    # Broadcast footage keeps the shipped detector (absent here, so no digest), as does everything with the switch off.
+    assert run("moving") == ("basketball-rfdetr.onnx", None, {None}, {"ball", "prefetch"})
+    monkeypatch.setenv("BALLFORM_FIXED_BALL_MODEL", "0")
+    assert run("courtside")[:3] == ("basketball-rfdetr.onnx", None, {None})
+    monkeypatch.delenv("BALLFORM_FIXED_BALL_MODEL")
+    fixed.unlink()
+    assert run("elevated")[:3] == ("basketball-rfdetr.onnx", None, {None})
