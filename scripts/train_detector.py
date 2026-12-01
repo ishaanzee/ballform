@@ -14,6 +14,9 @@ Training needs the rfdetr package, which is not a Ballform dependency:
     uv run --with "rfdetr[train,loggers]" --with onnx --with onnxsim \
         python scripts/train_detector.py train --data ~/Documents/ballform-detector-data/dataset \
         --output ~/Documents/ballform-detector-data/runs/m640
+
+`train --resume` continues from the checkpoint rfdetr leaves in the output folder after every epoch
+(scripts/run_detector_finetune.sh runs it in a retry loop).
 """
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ import argparse
 import collections
 import json
 import os
+import secrets
 import shutil
 import sys
 import time
@@ -42,6 +46,8 @@ OUTPUTS = len(SCHEMA) + 1
 BALLS, PLAYERS, RIM = {1, 2}, {4, 5, 6, 7, 8}, 10
 DEFAULT_DATA = Path.home() / "Documents/ballform-detector-data/dataset"
 DEFAULT_WEIGHTS = Path.home() / "Documents/ballform-detector-data/weights/rf-detr-medium.pth"
+WANDB_PROJECT = "ballform-detector"
+WANDB_HOST = "https://api.forge.coreweave.com"   # where `wandb login` put the credentials (~/.netrc)
 
 
 # ---------------------------------------------------------------- schema
@@ -98,23 +104,175 @@ def subset(data, out, limit):
     return Path(out)
 
 
-def _time_training(record):
-    """Make rfdetr's Lightning trainer report seconds per optimisation step into `record`."""
+def completed_epochs(path):
+    """Epochs finished in a full Lightning checkpoint, or None when the file cannot be resumed from."""
+    try:
+        import torch
+
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        if not checkpoint.get("optimizer_states") or "state_dict" not in checkpoint:
+            return None
+        # rfdetr saves at the end of a training epoch, where Lightning's `epoch` is still that epoch's index.
+        return int(checkpoint["epoch"]) + 1
+    except Exception as error:  # a truncated or foreign file: fall back to an older checkpoint
+        print(f"cannot resume from {path}: {error}")
+        return None
+
+
+def resume_point(output, read=completed_epochs):
+    """(checkpoint, epochs finished) for the furthest readable full checkpoint in `output`, or (None, 0).
+
+    rfdetr overwrites `last.ckpt` after every epoch and keeps `checkpoint_<epoch>.ckpt` every tenth; both
+    hold the weights, the optimizer, the LR schedule, the EMA weights and the best score so far. The
+    `.pth` files beside them hold weights only and are never resumed from."""
+    output = Path(output)
+    best = (None, 0)
+    for path in [output / "last.ckpt", *sorted(output.glob("checkpoint_*.ckpt"))]:
+        if path.is_file():
+            done = read(path)
+            if done is not None and done > best[1]:
+                best = (path, done)
+    return best
+
+
+EARLY_STOP_MARKER = "stopped-early.json"
+
+
+def training_plan(output, epochs, resume, read=completed_epochs):
+    """What `train` should do: ("fresh" | "resume" | "export", checkpoint, epochs already finished).
+
+    A run that early stopping ended leaves `stopped-early.json`; resuming it exports, it does not
+    train on."""
+    checkpoint, done = resume_point(output, read) if resume else (None, 0)
+    if checkpoint is None:
+        return "fresh", None, 0
+    stopped = (Path(output) / EARLY_STOP_MARKER).exists()
+    return ("export" if done >= epochs or stopped else "resume"), checkpoint, done
+
+
+def head_matches(model, checkpoint_path):
+    """True when the model's classification head is the checkpoint's, row for row (a warm start
+    that kept the classes, not one whose head was re-initialised)."""
+    import torch
+
+    saved = torch.load(checkpoint_path, map_location="cpu", weights_only=False)["model"]
+    head = model.model.model.class_embed
+    return (tuple(saved["class_embed.weight"].shape) == tuple(head.weight.shape)
+            and bool(torch.equal(saved["class_embed.weight"], head.weight.detach().cpu()))
+            and bool(torch.equal(saved["class_embed.bias"], head.bias.detach().cpu())))
+
+
+def wandb_environment(output, name, fresh=False, environ=None):
+    """Environment variables for a W&B run that continues across restarts, and uploads numbers only.
+
+    rfdetr's W&B logger takes a project and a run name but no run id, so a restarted training would
+    open a new run each time. The id is kept in `wandb-run-id.txt` in the output folder and handed to
+    wandb through its environment; a fresh training in the same folder gets a new id."""
+    environ = os.environ if environ is None else environ
+    id_file = Path(output) / "wandb-run-id.txt"
+    if fresh or not id_file.exists():
+        id_file.write_text(f"{name}-{secrets.token_hex(4)}\n")
+    settings = {"WANDB_RUN_ID": id_file.read_text().strip(), "WANDB_RESUME": "allow",
+                "WANDB_BASE_URL": environ.get("WANDB_BASE_URL", WANDB_HOST),
+                # Metrics and the settings below only: no code, git state, console output, package
+                # list or machine description. rfdetr logs no images and no checkpoints to W&B.
+                "WANDB_DISABLE_CODE": "true", "WANDB_DISABLE_GIT": "true", "WANDB_CONSOLE": "off",
+                "WANDB_X_SAVE_REQUIREMENTS": "false", "WANDB_X_DISABLE_META": "true", "WANDB_SILENT": "true"}
+    return settings
+
+
+def _time_training(record, output=None, every=50, release_mps=True, settings=None):
+    """Make rfdetr's Lightning trainer report seconds per step (one batch) into `record`.
+
+    With `output`, also print a line every `every` steps and append one line per finished epoch to
+    `epochs.jsonl` there, so a run that is restarted keeps its timings.
+
+    On MPS it also hands cached GPU buffers back whenever the input size changes (`release_mps`).
+    Multi-scale training feeds eleven sizes from 320 to 960; the MPS allocator keeps the buffers of
+    every size it has seen, and without this the process grew past 30 GB within 250 steps."""
     import pytorch_lightning as pl
     import rfdetr.training as training   # RFDETR.train() imports build_trainer from here when called
+    import torch
+
+    on_mps = lambda module: module.device.type == "mps"
+    gigabytes = lambda: torch.mps.driver_allocated_memory() / 2 ** 30
 
     class StepTimer(pl.Callback):
+        size, peak, epoch_peak, sizes, slow_since = None, 0., 0., (), 0
+
+        def heartbeat(self, took=None):
+            """`heartbeat` in the output folder: the typical step time and since when steps have been
+            ten times slower (0 if they are not). Its age says when the last batch finished; the
+            launcher reads it to notice a stalled run."""
+            steps = record.get("step_seconds", [])
+            typical = float(np.median(steps)) if len(steps) >= 20 else 0.
+            if took is not None:
+                slow = typical and took > 10 * typical
+                self.slow_since = (self.slow_since or int(time.time() - took)) if slow else 0
+            if output is not None:
+                (Path(output) / "heartbeat").write_text(f"{typical:.3f} {self.slow_since}\n")
+
+        def on_validation_batch_end(self, trainer, module, *args, **kwargs):
+            self.heartbeat()
+
+        def on_fit_start(self, trainer, module):
+            for logger in trainer.loggers:   # the recipe, as the W&B run's config
+                if settings and type(logger).__name__ == "WandbLogger":
+                    logger.experiment.config.update(settings, allow_val_change=True)
+
+        def on_train_epoch_start(self, trainer, module):
+            self.epoch_started, self.epoch_steps, self.validation_took = time.perf_counter(), [], None
+            self.epoch_peak = 0.
+
         def on_train_batch_start(self, trainer, module, batch, batch_idx):
             self.started = time.perf_counter()
 
         def on_train_batch_end(self, trainer, module, outputs, batch, batch_idx):
-            record.setdefault("step_seconds", []).append(time.perf_counter() - self.started)
+            took = time.perf_counter() - self.started
+            record.setdefault("step_seconds", []).append(took)
+            self.epoch_steps.append(took)
+            self.heartbeat(took)
+            memory = ""
+            if on_mps(module):
+                size = tuple(batch[0].tensors.shape[-2:])
+                self.peak = max(self.peak, gigabytes())
+                self.epoch_peak = max(self.epoch_peak, self.peak)
+                self.sizes = (*self.sizes, size[-1])
+                if release_mps and size != self.size:
+                    torch.mps.empty_cache()
+                self.size = size
+                memory = f", GPU memory peak {self.peak:.1f} GB (input sizes {min(self.sizes)}-{max(self.sizes)})"
+            if output is not None and (batch_idx + 1) % every == 0:
+                print(f"epoch {trainer.current_epoch + 1}/{trainer.max_epochs} step {batch_idx + 1}/"
+                      f"{trainer.num_training_batches}: {np.median(self.epoch_steps[-every:]):.2f} s/step, "
+                      f"{(time.perf_counter() - self.epoch_started) / 60:.1f} min into the epoch{memory}", flush=True)
+                self.peak, self.sizes = 0., ()
 
         def on_validation_start(self, trainer, module):
             self.validation = time.perf_counter()
+            if release_mps and on_mps(module):
+                torch.mps.empty_cache()
 
         def on_validation_end(self, trainer, module):
-            record.setdefault("validation_seconds", []).append(time.perf_counter() - self.validation)
+            self.validation_took = time.perf_counter() - self.validation
+            if on_mps(module):
+                self.epoch_peak = max(self.epoch_peak, gigabytes())
+                if release_mps:
+                    torch.mps.empty_cache()
+            record.setdefault("validation_seconds", []).append(self.validation_took)
+
+        def on_train_epoch_end(self, trainer, module):   # validation has already run inside the epoch
+            if output is None or not self.epoch_steps:
+                return
+            metrics = {key: float(value) for key, value in trainer.callback_metrics.items() if key.startswith("val/")}
+            line = {"epoch": trainer.current_epoch + 1, "steps": len(self.epoch_steps),
+                    "seconds_per_step": float(np.median(self.epoch_steps)),
+                    "epoch_seconds": time.perf_counter() - self.epoch_started,
+                    "validation_seconds": self.validation_took, "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "gpu_memory_peak_gb": round(self.epoch_peak, 2) if on_mps(module) else None, **metrics}
+            with open(Path(output) / "epochs.jsonl", "a") as log:
+                log.write(json.dumps(line) + "\n")
+            print("epoch done", json.dumps(line), flush=True)
 
     build = training.build_trainer
 
@@ -139,36 +297,99 @@ def train(args):
     weights = Path(args.weights).expanduser()
     weights.parent.mkdir(parents=True, exist_ok=True)
     # COCO weights are trained at 576; rfdetr interpolates the position embeddings to the 640 grid.
-    model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(weights))
-    timing = {}
-    _time_training(timing)
-    started = time.time()
-    model.train(dataset_dir=str(data), output_dir=str(output), epochs=args.epochs, batch_size=args.batch_size,
-                grad_accum_steps=args.grad_accum, lr=args.lr, resolution=RESOLUTION, device=args.device,
-                num_workers=args.workers, tensorboard=False, progress_bar=None if args.quiet else "tqdm")
-    timing["wall_seconds"] = time.time() - started
-    steps = timing.get("step_seconds", [])
-    warm = steps[2:] if len(steps) > 4 else steps
-    timing.update(steps=len(steps), batch_size=args.batch_size, device=args.device,
-                  seconds_per_step=float(np.median(warm)) if warm else None,
-                  images_per_second=args.batch_size / float(np.median(warm)) if warm else None)
-    timing.pop("step_seconds", None)
-    (output / "timing.json").write_text(json.dumps(timing, indent=1))
-    print("timing", json.dumps(timing))
+    if args.warm_start:
+        # Start from an earlier fine-tune of the same ten classes (weights only: a new optimizer
+        # and LR schedule). The head must come over unchanged, or the classes would be shuffled.
+        warm = Path(args.warm_start).expanduser()
+        model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(warm), num_classes=len(class_names))
+        if not head_matches(model, warm):
+            raise SystemExit(f"{warm}: classification head does not match the dataset's {len(class_names)} classes")
+        weights = warm
+    else:
+        model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(weights))
+    action, checkpoint, done = training_plan(output, args.epochs, args.resume)
+    if action == "export":
+        print(f"{checkpoint} has all {done} of {args.epochs} epochs: nothing left to train, exporting", flush=True)
+    else:
+        print(f"resuming from {checkpoint} after epoch {done} of {args.epochs}" if action == "resume"
+              else f"training from {weights}, {args.epochs} epochs", flush=True)
+        timing = {}
+        tracking = {}
+        if args.wandb:
+            name = args.wandb_run or output.name
+            os.environ.update(wandb_environment(output, name, fresh=action == "fresh"))
+            tracking = {"wandb": True, "project": args.wandb_project, "run": name}
+            print(f"W&B run {os.environ['WANDB_RUN_ID']} in project {args.wandb_project} at "
+                  f"{os.environ['WANDB_BASE_URL']}", flush=True)
+        import importlib.metadata
+        recipe = {"model": "RF-DETR-M", "rfdetr": importlib.metadata.version("rfdetr"), "resolution": RESOLUTION, "epochs": args.epochs,
+                  "batch_size": args.batch_size, "grad_accum": args.grad_accum, "lr": args.lr,
+                  "multi_scale": args.multi_scale, "device": args.device, "classes": class_names,
+                  "dataset": data.name, "initial_weights": str(weights), "early_stop_patience": args.early_stop,
+                  "train_images": len(json.loads((data / "train/_annotations.coco.json").read_text())["images"])}
+        _time_training(timing, output, args.log_every, not args.keep_mps_cache, recipe)
+        started = time.time()
+        # checkpoint_interval=10 is rfdetr's default, set here because resuming depends on it: last.ckpt
+        # is rewritten after every epoch and checkpoint_<epoch>.ckpt kept every tenth. (At 1, rfdetr
+        # drops last.ckpt and keeps a 0.5 GB file per epoch instead.)
+        model.train(dataset_dir=str(data), output_dir=str(output), epochs=args.epochs, batch_size=args.batch_size,
+                    grad_accum_steps=args.grad_accum, lr=args.lr, resolution=RESOLUTION, device=args.device,
+                    num_workers=args.workers, tensorboard=False, progress_bar=None if args.quiet else "tqdm",
+                    checkpoint_interval=10, multi_scale=args.multi_scale, **tracking,
+                    **({"early_stopping": True, "early_stopping_patience": args.early_stop} if args.early_stop else {}),
+                    **({"resume": str(checkpoint)} if action == "resume" else {}))
+        timing["wall_seconds"] = time.time() - started
+        _, trained = resume_point(output)
+        if args.early_stop and 0 < trained < args.epochs:
+            # Validation mAP did not improve for `early_stop` epochs. Marked, so that running the same
+            # command again exports the best checkpoint and does not train on.
+            (output / EARLY_STOP_MARKER).write_text(json.dumps({"epochs_trained": trained, "of": args.epochs,
+                                                                "patience": args.early_stop}))
+            print(f"stopped early after epoch {trained} of {args.epochs}", flush=True)
+        steps = timing.get("step_seconds", [])
+        warm = steps[2:] if len(steps) > 4 else steps
+        timing.update(steps=len(steps), batch_size=args.batch_size, device=args.device, resumed_after_epoch=done,
+                      seconds_per_step=float(np.median(warm)) if warm else None,
+                      images_per_second=args.batch_size / float(np.median(warm)) if warm else None)
+        timing.pop("step_seconds", None)
+        (output / "timing.json").write_text(json.dumps(timing, indent=1))
+        print("timing", json.dumps(timing))
     # Export the best checkpoint of the run (rfdetr keeps the better of the regular and EMA weights),
     # not whatever the last step left in memory.
     best = output / "checkpoint_best_total.pth"
     if best.exists():
         model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(best), num_classes=len(class_names))
-    onnx_path = export_model(model, class_names, output / "basketball-rfdetr-ballform.onnx")
+    onnx_path = export_model(model, class_names, output / "basketball-rfdetr-ballform.onnx", check_frames(data))
     verify(onnx_path, args.verify_frame)
     return onnx_path
 
 
+def check_frames(data, count=6):
+    """A few validation images spread over the split, to check an export on real detections."""
+    files = sorted((Path(data) / "valid").glob("*.jpg"))
+    return [cv2.imread(str(path)) for path in files[:: max(1, len(files) // count)][:count]]
+
+
 # ---------------------------------------------------------------- export
 
-def export_model(model, class_names, target):
-    """Write `target` with the shipped schema from an rfdetr model whose head is in training order."""
+def set_difference(ref_logits, ref_boxes, logits, boxes, floor=-1.1):
+    """Largest gap between two models' detections taken as sets: for every (query, class) scoring
+    over `floor` (a sigmoid of 0.25, the app's threshold) in one, the nearest in the other by box
+    and that class's logit. 0.0 when neither has any.
+
+    The decoder's queries are the encoder's 300 best proposals; two near-tied proposals can swap
+    places between PyTorch and ONNX Runtime, which moves whole rows without changing a detection."""
+    worst = 0.
+    for a_logits, a_boxes, b_logits, b_boxes in ((ref_logits, ref_boxes, logits, boxes), (logits, boxes, ref_logits, ref_boxes)):
+        for query, category in zip(*np.nonzero(a_logits > floor)):
+            gap = np.abs(b_boxes - a_boxes[query]).max(axis=1) + np.abs(b_logits[:, category] - a_logits[query, category])
+            worst = max(worst, float(gap.min()))
+    return worst
+
+
+def export_model(model, class_names, target, frames=()):
+    """Write `target` with the shipped schema from an rfdetr model whose head is in training order.
+    `frames`: images to check the export on, besides a noise image."""
     import torch
 
     network = model.model.model
@@ -177,12 +398,13 @@ def export_model(model, class_names, target):
     if head.out_features != len(class_names) + 1:
         raise ValueError(f"Head has {head.out_features} outputs for {len(class_names)} classes")
     # Reference outputs in training order, to check the exported file against below.
-    probe = np.random.default_rng(0).integers(0, 255, (360, 640, 3), dtype=np.uint8)
+    probes = [np.random.default_rng(0).integers(0, 255, (360, 640, 3), dtype=np.uint8), *frames]
     network.eval()
+    references = []
     with torch.no_grad():
-        reference = network(torch.from_numpy(preprocess(probe)).to(head.weight.device, head.weight.dtype))
-    ref_logits = reference["pred_logits"].float().cpu().numpy()
-    ref_boxes = reference["pred_boxes"].float().cpu().numpy()
+        for probe in probes:
+            reference = network(torch.from_numpy(preprocess(probe)).to(head.weight.device, head.weight.dtype))
+            references.append((reference["pred_logits"].float().cpu().numpy(), reference["pred_boxes"].float().cpu().numpy()))
     weight, bias = reorder_head(head.weight.detach().cpu().numpy(), head.bias.detach().cpu().numpy(), rows)
     # Only the decoder's classification layer feeds `labels`; the encoder proposal heads rank
     # queries by their best class and stay as trained.
@@ -198,17 +420,23 @@ def export_model(model, class_names, target):
     shutil.copyfile(exported, target)
     import onnxruntime as ort
     session = ort.InferenceSession(str(target), providers=["CPUExecutionProvider"])
-    dets, labels = session.run(["dets", "labels"], {"input": preprocess(probe)})
-    worst = float(np.abs(dets - ref_boxes).max())
-    for slot, row in enumerate(rows):
-        if row is None:
-            if labels[..., slot].max() > -10:
+    used = [slot for slot, row in enumerate(rows) if row is not None]
+    worst, detections = 0., 0
+    for probe, (ref_logits, ref_boxes) in zip(probes, references):
+        dets, labels = session.run(["dets", "labels"], {"input": preprocess(probe)})
+        for slot, row in enumerate(rows):
+            if row is None and labels[..., slot].max() > -10:
                 raise SystemExit(f"Unused output {slot} can score")
-        else:
-            worst = max(worst, float(np.abs(labels[..., slot] - ref_logits[..., row]).max()))
+        trained = ref_logits[0][:, [rows[slot] for slot in used]]     # the trained rows, in schema order
+        exported = labels[0][:, used]
+        by_query = max(float(np.abs(dets - ref_boxes).max()), float(np.abs(exported - trained).max()))
+        # Query by query where the order held; else detection by detection (see set_difference).
+        worst = max(worst, by_query if by_query <= 1e-2 else set_difference(trained, ref_boxes[0], exported, dets[0]))
+        detections += int((exported > -1.1).any(axis=1).sum())
     if worst > 1e-2:
         raise SystemExit(f"Exported ONNX differs from the trained model by {worst:.4f}")
-    print(f"export matches the trained model (max difference {worst:.2e}); classes moved to their schema slots")
+    print(f"export matches the trained model (max difference {worst:.2e} over {len(probes)} images, "
+          f"{detections} detections); classes moved to their schema slots")
     (target.with_suffix(".json")).write_text(json.dumps({"classes": SCHEMA, "trained_order": class_names,
                                                          "resolution": RESOLUTION}, indent=1))
     return target
@@ -219,7 +447,8 @@ def export(args):
 
     model = RFDETRMedium(resolution=RESOLUTION, pretrain_weights=str(Path(args.checkpoint).expanduser()),
                          num_classes=len(dataset_class_names(Path(args.data).expanduser())))
-    target = export_model(model, dataset_class_names(Path(args.data).expanduser()), Path(args.onnx).expanduser())
+    target = export_model(model, dataset_class_names(Path(args.data).expanduser()), Path(args.onnx).expanduser(),
+                          check_frames(Path(args.data).expanduser()))
     verify(target, args.verify_frame)
 
 
@@ -416,6 +645,21 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--limit", type=int, help="smoke test: train on this many images per split")
     p.add_argument("--quiet", action="store_true")
+    p.add_argument("--multi-scale", default="per-batch", choices=("per-batch", "off"),
+                   help="per-batch (rfdetr's default): each batch at one of eleven sizes, 320-960; off: always 640")
+    p.add_argument("--log-every", type=int, default=50, help="steps between progress lines")
+    p.add_argument("--keep-mps-cache", action="store_true",
+                   help="do not release cached MPS buffers when the input size changes (to measure the growth)")
+    p.add_argument("--wandb", action="store_true",
+                   help="log metrics to Weights & Biases; a resumed training continues the same W&B run")
+    p.add_argument("--wandb-project", default=WANDB_PROJECT)
+    p.add_argument("--wandb-run", help="W&B run name (default: the output folder's name)")
+    p.add_argument("--resume", action="store_true",
+                   help="continue from the checkpoint in --output if there is one (same settings as the first run)")
+    p.add_argument("--early-stop", type=int, default=0, metavar="EPOCHS",
+                   help="stop when validation mAP has not improved for this many epochs (0: never)")
+    p.add_argument("--warm-start", help="weights of an earlier fine-tune of the same classes to start from "
+                                        "(a .pth; default: the COCO weights)")
     p.add_argument("--verify-frame", help="an image to run through app/basketball.py after export")
     p.set_defaults(run=train)
     p = commands.add_parser("export", help="checkpoint -> ONNX in the shipped schema")

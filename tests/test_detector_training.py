@@ -143,3 +143,82 @@ def test_blind_sets_are_named_for_exclusion():
     assert set(build.BLIND_FILES) >= {"holdout.csv", "holdout2.csv", "holdout3.csv", "holdout4.csv",
                                       "fixed-holdout.csv"}
     assert set(build.BLIND_STAGING) == {"holdout4", "fixed-holdout"}
+
+
+def test_resume_picks_the_furthest_readable_checkpoint(tmp_path):
+    epochs = {"last.ckpt": 7, "checkpoint_4.ckpt": 5, "checkpoint_best_total.pth": 9, "last_ema.pth": 9}
+    read = lambda path: epochs[path.name]
+    assert train.resume_point(tmp_path, read) == (None, 0)               # an empty folder starts fresh
+    for name in epochs:
+        (tmp_path / name).write_bytes(b"x")
+    assert train.resume_point(tmp_path, read) == (tmp_path / "last.ckpt", 7)   # weights-only .pth files never count
+    epochs["last.ckpt"] = None                                           # unreadable: the older archive is used
+    assert train.resume_point(tmp_path, read) == (tmp_path / "checkpoint_4.ckpt", 5)
+    assert train.completed_epochs(tmp_path / "last.ckpt") is None        # not a checkpoint at all
+
+
+def test_training_plan_follows_the_resume_flag(tmp_path):
+    read = lambda path: 3
+    assert train.training_plan(tmp_path, 40, True, read) == ("fresh", None, 0)
+    (tmp_path / "last.ckpt").write_bytes(b"x")
+    assert train.training_plan(tmp_path, 40, False, read) == ("fresh", None, 0)   # without --resume: start over
+    assert train.training_plan(tmp_path, 40, True, read) == ("resume", tmp_path / "last.ckpt", 3)
+    assert train.training_plan(tmp_path, 3, True, read) == ("export", tmp_path / "last.ckpt", 3)
+
+
+def test_train_arguments_include_resume(monkeypatch):
+    seen = []
+    monkeypatch.setattr(train, "train", seen.append)   # main() looks the function up when it builds the parser
+    train.main(["train", "--output", "out", "--resume", "--epochs", "3", "--device", "mps"])
+    train.main(["train", "--output", "out"])
+    assert [(a.resume, a.epochs, a.device) for a in seen] == [(True, 3, "mps"), (False, 40, "cuda")]
+
+
+def test_wandb_run_id_is_kept_for_a_resumed_run(tmp_path, monkeypatch):
+    first = train.wandb_environment(tmp_path, "m640", fresh=True, environ={})
+    assert first["WANDB_RUN_ID"].startswith("m640-") and first["WANDB_RESUME"] == "allow"
+    assert first["WANDB_BASE_URL"] == train.WANDB_HOST
+    assert first["WANDB_DISABLE_CODE"] == first["WANDB_DISABLE_GIT"] == "true"
+    again = train.wandb_environment(tmp_path, "m640", environ={"WANDB_BASE_URL": "https://example.test"})
+    assert again["WANDB_RUN_ID"] == first["WANDB_RUN_ID"]              # a restart continues the same run
+    assert again["WANDB_BASE_URL"] == "https://example.test"
+    assert train.wandb_environment(tmp_path, "m640", fresh=True, environ={})["WANDB_RUN_ID"] != first["WANDB_RUN_ID"]
+    seen = []
+    monkeypatch.setattr(train, "train", seen.append)
+    train.main(["train", "--output", "out", "--wandb", "--multi-scale", "off"])
+    assert (seen[0].wandb, seen[0].wandb_project, seen[0].wandb_run, seen[0].multi_scale) == (
+        True, "ballform-detector", None, "off")
+
+
+def test_an_early_stopped_run_exports_when_resumed(tmp_path):
+    read = lambda path: 12
+    (tmp_path / "last.ckpt").write_bytes(b"x")
+    assert train.training_plan(tmp_path, 30, True, read)[0] == "resume"
+    (tmp_path / train.EARLY_STOP_MARKER).write_text("{}")
+    assert train.training_plan(tmp_path, 30, True, read) == ("export", tmp_path / "last.ckpt", 12)
+    assert train.training_plan(tmp_path, 30, False, read) == ("fresh", None, 0)
+
+
+def test_version_2_hoop_area_and_corrected_marks():
+    from scripts import build_detector_dataset_v2 as v2
+
+    reach = v2.extended([100, 50, 160, 70])
+    assert reach == [70, 5, 190, 154]                    # half a rim width each side, from above the ring to under the net
+    record = {"group": "yt:jzIBSgQpt-Q", "boxes": [{"cls": 10, "src": "rim_manual", "box": [20.0, 220.0, 52.0, 234.0]},
+                                                   {"cls": 10, "src": "rim_fixed", "box": [20.0, 220.0, 52.0, 234.0]}]}
+    fixed = v2.fixed_hoops(record)
+    assert fixed["boxes"][0]["box"] == [21.0, 223.0, 51.0, 234.0] and fixed["boxes"][1]["box"] == [20.0, 220.0, 52.0, 234.0]
+    assert v2.fixed_hoops({"group": "yt:other", "boxes": []}) == {"group": "yt:other", "boxes": []}
+
+
+def test_export_check_tolerates_swapped_queries_but_not_changed_detections():
+    logits = np.full((4, 3), -8.)
+    logits[0, 1], logits[2, 0] = 2., 1.
+    boxes = np.array([[.1, .1, .05, .05], [.5, .5, .1, .1], [.7, .2, .05, .05], [.3, .8, .1, .1]])
+    order = [2, 1, 0, 3]                                            # two queries change places
+    assert train.set_difference(logits, boxes, logits[order], boxes[order]) < 1e-9
+    moved = boxes[order].copy()
+    moved[0] += .05                                                 # one detection's box differs
+    assert train.set_difference(logits, boxes, logits[order], moved) > .04
+    quiet = np.full((4, 3), -8.)
+    assert train.set_difference(quiet, boxes, quiet, boxes[order]) == 0.
