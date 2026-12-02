@@ -291,3 +291,108 @@ On the dataset-v2 test split it finds 28 of 29 ball-in-basket boxes (shipped: 26
 The outcome model refit leave-one-game-out on each detector's own runs: shipped 379 right of 389 called (429 shots found by the refit's matching), second 369 right of 382 called (412 shots), AUC 0.987 and 0.983. So about 9 of the 19 make/miss losses go away with an outcome model fitted to the new detector; the 17 fewer shots found and the 13 more false shots do not. Neither `app/outcome_model.json` nor the shipped detector file was changed.
 
 The export check compares detections as sets where the query order differs: two near-tied proposals can swap places between PyTorch and ONNX Runtime, which the old query-by-query check reported as a 2.4 difference on a correct export.
+
+## version 3 (2026-12-01)
+
+### why the second retrain trails on broadcast
+
+The same swap replays as the first diagnosis, shipped run against the second retrain's run (`scripts/detector_diagnosis/replay_swaps.py` with `DIAGNOSIS_NEW_ARM=v2-model`, then `attribute_arm.py`; outputs in `eval/staging/detector-diagnosis-v2/`). One piece of the shipped run's observations is put into the retrained run and the clip rescored, with no inference. The unswapped replays reproduce both reports exactly, and swapping all five pieces gives the shipped result back (430 found, 414 right, 40 false shots). The counts below say how many of each loss a single piece undoes; a loss can be undone by more than one piece.
+
+| undone by the shipped run's | 31 lost shots | 25 new false shots | 23 lost make/miss calls | 25 lost type calls |
+|---|---|---|---|---|
+| players (poses and player boxes) | 14 (8 by nothing else) | 7 | 1 | 13 (9) |
+| chosen ball | 11 (6) | 14 (9) | 9 (4) | 10 (4) |
+| ball-in-basket events | 5 (2) | 8 (6) | 10 (5) | 4 (3) |
+| rim boxes | 4 (2) | 3 | 6 (3) | 4 |
+| role events and possession boxes | 3 | 0 | 0 | 1 |
+| no single piece | 4 | 1 | 4 | 1 |
+
+Examples: players `0ab32365534b@7.4`, `ec0725d265ab@3.67`, `67630e50f99d@5.2` (type); ball `c1d6a277c582@4.2`, `52f31361eb4e@1.55`, `0c861a04c04f@2.07` (false shot); ball-in-basket `dc73543b4b21@4.85`, `22679dd92917@3.47` (false shot), `5c660594d407@3.8` (call); rims `87a81243f5e5@3.9`, `2e683f3c5b9a@4.05` (call). Seven of the lost shots have a new false shot within 2.5 s in the same clip: the shot was found at another time. 21 of the 23 lost calls are "unknown", not a wrong call. The lost type calls are layups and dunks read as tips or floaters (15) and floaters read as jump shots (5).
+
+The 14 gained shots are layups, tips and dunks at the rim (9 of 14 found as rim attempts): put into the shipped run, the retrained ball-in-basket events find 6 of them, its players 3, its ball 2 to 3, its rims 2. The 12 removed false shots come from its ball-in-basket events (5), ball (5), players (5) and rims (4), mostly overlapping.
+
+What is behind each piece:
+
+- **Players: the shooter is not a player.** Of 2,404 shooter boxes of the shipped run within 0.4 s of a labeled release, the retrained run has neither a pose nor a player box on 371 (shipped: 46). The cause is a label rule. Versions 1 and 2 kept a player or role box only where one class reached 0.5. The shipped detector splits many shooters between classes (jump-shot 0.4, layup-dunk 0.3, player 0.2), so in the 1,263 release frames of version 2, 272 people it plainly sees (class scores adding up to 0.5 or more) were exported as background, 190 of them with a role class at 0.3 or more. The retrained model learned to drop them.
+- **Role classes are not the cause**, although they score lower (jump-shot found 53% as often at the app's 0.3 cut, layup-dunk 40%): giving the retrained run the shipped role events restores 3 shots and 1 type call.
+- **Ball: it finds more balls, and they are real.** After labeled releases the retrained run holds a ball on 1,730 frames where the shipped run has none, against 472 the other way. In a sample looked at by eye (30 tiles), 12 or 13 of the 17 retrained-only balls were balls in play; 2 or 3 of the 13 shipped-only ones were (the rest: a cooler, a clipboard, heads, a shoe). The shot code reads the fuller track differently (second arcs and tips after a shot). This is not a labeling error and nothing in the dataset was changed for it.
+- **Ball-in-basket fires on more shots**, makes and misses alike: at 0.5 on 92% of labeled makes and 65% of misses, against 80% and 52%, and for more frames. The shot code takes it as the ball reaching the basket, which makes rim attempts out of rebounds (6 false shots) and finds 6 shots the shipped run missed. 155 of the 184 labels on version 2's new frames have the ball inside the net or hidden in it, so the definition was not widened by the labels; the class is simply sharper than the shipped one, and the outcome model was fitted to the shipped one.
+- **Rim boxes are about 5% shorter** (2.5% narrower) than the shipped detector's on the same frame. The broadcast rim label was the native-resolution crop's box, which is 6% shorter than the full-view box the app works with.
+
+**Thresholds.** The retrained detector's ball scores are about 0.04 higher on the same ball (0.07 on fixed cameras), its rim scores 0.04 higher (0.22 on fixed cameras: 0.92 against 0.69), its role scores 0.05 to 0.11 lower. Applying a per-model cut to the saved retrained run does not close the gap: a ball cut of 0.5, 0.6 or 0.7 leaves 413 found and takes false shots from 53 to 50, 50 and 46 while found-and-called-right falls from 379 to 378, 377 and 372; a ball-in-basket cut of 0.6 or 0.7 loses shots (411, 408 found) for 52 and 46 false shots. A lower role cut cannot recover more than the 3 shots the shipped role events recover. These cuts were applied after tracking, so they approximate a real threshold. No app default was changed.
+
+**Not confirmed: fixed-camera rims.** The second retrain's 216 rim detections on no labeled rim are on the two fixed test videos. Nothing in the dev results ties a loss to them (the fixed dev set improved), and hard negatives could only come from the training videos, where the model already fits the hand marks. Left as it was; it stays a risk for fixed footage the model has not seen.
+
+### what changed in the data
+
+`scripts/build_detector_dataset_v3.py` exports `~/Documents/ballform-detector-data/dataset-v3`; `dataset` and `dataset-v2` are unchanged, and the splits and the blind-set refusal are the same.
+
+- **People are labeled per person.** The detections of one person (boxes overlapping the surest one by IoU 0.6) make one label with the surest class and its box. It is kept when that class reaches 0.5, as before, or when it is a role class and the person's class scores add up to 0.5 (source `distill_split`: 489 boxes). All 6,468 frames were relabeled from the cached detections.
+- **Broadcast rims take the full-view box** where the full view has the rim at 0.5 (4,416 of 4,441; source `rim_full`).
+- **1,476 more frames around labeled releases** (0.3 s and 0.13 s before and after, and the release itself; 2,203 candidates), labeled by version 2's release rule. A ball in a net zone that nobody looked at leaves the frame out (200 frames), as does anything else the rule is unsure of.
+
+Review (`review/v3a`, three Sonnet sub-agents, 358 person tiles): 53 of 58 misplaced boxes were rejected (the other five landed on unlabeled spectators or were called partial or unsure). I read 24 tiles before seeing their verdicts and agreed on 20, with no disagreement on whether a person was there except one tile I called no person and they called partial.
+
+| people boxes | checked | not a person | covers under half a body | spans two people |
+|---|---|---|---|---|
+| one class at 0.5 (as before) | 60 | 0 | 0 | 16 |
+| split, role class surest (used) | 140 | 1 (0.7%, 0.1–3.9) | 1 | 56 |
+| split, plain player or referee, broadcast (not used) | 60 | 5 (8%) | 4 | 19 |
+| split, plain player or referee, fixed (not used) | 40 | 12 (30%) | 15 | 5 |
+
+The split rule was first applied to every people class; the review found bags, chairs and half bodies among the plain players and referees, so it is used for the role classes only. "Spans two people" is as common among the boxes kept as before (players overlap at the basket), so it is not held against the new ones. Whether the role is the right one was not judged; the role labels stay as noisy as the shipped detector makes them.
+
+6,768 frames: 2,250 fixed-camera (unchanged) and 4,518 broadcast.
+
+| | train fixed | train broadcast | valid fixed | valid broadcast | test fixed | test broadcast | all |
+|---|---|---|---|---|---|---|---|
+| frames | 1,550 | 3,357 | 292 | 440 | 408 | 721 | 6,768 |
+| ball | 1,356 | 3,330 | 292 | 436 | 408 | 716 | 6,538 |
+| ball-in-basket | 7 | 150 | 9 | 17 | 0 | 29 | 212 |
+| rim | 2,822 | 3,287 | 584 | 436 | 602 | 718 | 8,449 |
+| player | 11,092 | 27,676 | 2,668 | 3,555 | 3,635 | 5,739 | 54,365 |
+| player-in-possession | 74 | 270 | 45 | 23 | 21 | 35 | 468 |
+| player-jump-shot | 65 | 538 | 0 | 74 | 19 | 128 | 824 |
+| player-layup-dunk | 10 | 243 | 0 | 52 | 4 | 70 | 379 |
+| player-shot-block | 12 | 691 | 3 | 95 | 2 | 104 | 907 |
+| referee | 740 | 8,501 | 316 | 1,015 | 335 | 1,653 | 12,560 |
+| number | 1,132 | 14,526 | 875 | 1,653 | 649 | 3,109 | 21,944 |
+
+Rebuild: `candidates`, `detect` (GPU; run again until it reports all clips done), `label`, `sheets`, verdicts into `review/v3a/verdicts/*.jsonl`, `review`, `export`.
+
+### the third run
+
+`scripts/run_detector_finetune_v3.sh` trains on `dataset-v3` into `~/Documents/ballform-detector-data/runs/m640-v3` (W&B run `m640-v3`), up to 30 epochs with early stopping after 6, from the second run's best weights (`runs/m640-v2/checkpoint_best_ema.pth`; same classes, head checked at load). Afterwards it runs, by itself, the test-split comparisons on dataset-v3 and dataset-v2, the broadcast dev set (`detector-precision/v3-model`, paired with `fp32-main`), the fixed-camera dev set (`fixed-v3`, paired with `fixed-shipped`, and compared with `fixed-v2`) and the outcome-model refit; the log is `after-training.log`. Everything under "resuming after a restart" holds. Start it again with
+
+```bash
+cd ~/Documents/ballform/.claude/worktrees/finetune && nohup scripts/run_detector_finetune_v3.sh </dev/null >/dev/null 2>&1 &
+```
+
+## version 3: result (2026-12-02)
+
+The third run stopped after epoch 16 of 30; the best was epoch 10, validation mAP 50:95 0.660 on dataset-v3's validation split (0.626 after its first epoch; not comparable with the second run's 0.655, whose split had other labels). Export: `runs/m640-v3/basketball-rfdetr-ballform.onnx`; tables: `compare.log` (dataset-v3 test split) and `compare-v2-dataset.log`.
+
+End to end on the dev sets (`detector-precision/v3-model` paired with `fp32-main`; `fixed-v3` paired with `fixed-shipped`):
+
+| broadcast dev, 484 labeled shots | shipped | second | third | third, gains / losses against shipped |
+|---|---|---|---|---|
+| found | 430 | 413 | 421 | 11 / 20 |
+| make/miss right, found in both | 397 of 409 | | 376 of 409 | 5 / 26 |
+| found and called right | 414 | 379 | 383 | 12 / 43 |
+| shot type right, found in both | 340 of 399 | | 339 of 399 | 13 / 14 |
+| false shots | 40 | 53 | 46 | 13 gone / 19 new |
+
+| fixed dev, 44 labeled shots | shipped | second | third | third against shipped | third against second |
+|---|---|---|---|---|---|
+| found | 39 | 41 | 40 | 3 / 2 | 0 / 1 |
+| found and called right | 32 | 35 | 34 | 6 / 4 | 1 / 2 |
+| shot type right, found in both | 30 of 36 | | 28 of 36 | 2 / 4 | 3 / 3 (31 of 39 both) |
+| false shots | 3 | 1 | 0 | 3 gone / 0 new | 1 gone / 0 new |
+
+The outcome model refit leave-one-game-out on the third run's own measurements: 384 right of 393 called (420 shots found by the refit's matching), AUC 0.989. Shipped: 379 of 389 (429 shots); second: 369 of 382 (412). `app/outcome_model.json`, the shipped detector and `models/basketball-rfdetr-fixed.onnx` were not changed.
+
+What the data changes did: the shooter is missing as a player on 160 of the shipped run's 2,404 shooter boxes (second: 371, shipped: 46), and the type calls are level with the shipped detector's (13 gains, 14 losses, where the second had 12 and 25). Lost shots went from 31 to 20 and new false shots from 25 to 19. The make/miss calls did not move with the shipped outcome model (26 lost), as expected: the ball-in-basket class and the fuller ball track were left as they are, and the outcome model is fitted to the shipped detector's. With a model fitted to the new detector the calls are at least as good as the shipped pair's.
+
+On the test splits the third model is like the second on balls, ball-in-basket and broadcast rims. On dataset-v2's test split it finds more of the role classes than the second did (jump-shot 67 of 79 against 63, layup-dunk 26 of 35 against 23, in-possession 27 of 38, the same), still under the shipped model's 76, 34 and 36. Three things on the two fixed test videos are worse than the second model: false balls at empty nets (27 of 340 frames against 6; shipped 135), jump-shot detections on no labeled shooter (87 against 23) and rim detections on no labeled rim (325 against 216; shipped 14).
+
+**Against the goal** (at least the shipped detector on broadcast dev, and the second run's fixed-camera gain): not met with the shipped outcome model. Broadcast: 9 fewer shots found, 31 fewer found and called right, 6 more false shots; none of the differences in found, type or false shots is beyond chance on its own (p 0.15, 1.0, 0.38), the make/miss one is. Fixed: the gain over the shipped detector holds (40 found against 39, 34 called right against 32, no false shot against 3) and is one shot short of the second run's. What still blocks it: the shot code and the outcome model read a ball-in-basket class and a ball track that are sharper than the ones they were tuned on. That is downstream of the detector; the outcome refit alone closes the make/miss gap, and the shots found (20 lost, 11 gained) and false shots need the same look at the shot code.
