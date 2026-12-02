@@ -366,3 +366,32 @@ Rebuild: `candidates`, `detect` (GPU; run again until it reports all clips done)
 ```bash
 cd ~/Documents/ballform/.claude/worktrees/finetune && nohup scripts/run_detector_finetune_v3.sh </dev/null >/dev/null 2>&1 &
 ```
+
+## version 3: result (2026-12-02)
+
+The third run stopped after epoch 16 of 30; the best was epoch 10, validation mAP 50:95 0.660 on dataset-v3's validation split (0.626 after its first epoch; not comparable with the second run's 0.655, whose split had other labels). Export: `runs/m640-v3/basketball-rfdetr-ballform.onnx`; tables: `compare.log` (dataset-v3 test split) and `compare-v2-dataset.log`.
+
+End to end on the dev sets (`detector-precision/v3-model` paired with `fp32-main`; `fixed-v3` paired with `fixed-shipped`):
+
+| broadcast dev, 484 labeled shots | shipped | second | third | third, gains / losses against shipped |
+|---|---|---|---|---|
+| found | 430 | 413 | 421 | 11 / 20 |
+| make/miss right, found in both | 397 of 409 | | 376 of 409 | 5 / 26 |
+| found and called right | 414 | 379 | 383 | 12 / 43 |
+| shot type right, found in both | 340 of 399 | | 339 of 399 | 13 / 14 |
+| false shots | 40 | 53 | 46 | 13 gone / 19 new |
+
+| fixed dev, 44 labeled shots | shipped | second | third | third against shipped | third against second |
+|---|---|---|---|---|---|
+| found | 39 | 41 | 40 | 3 / 2 | 0 / 1 |
+| found and called right | 32 | 35 | 34 | 6 / 4 | 1 / 2 |
+| shot type right, found in both | 30 of 36 | | 28 of 36 | 2 / 4 | 3 / 3 (31 of 39 both) |
+| false shots | 3 | 1 | 0 | 3 gone / 0 new | 1 gone / 0 new |
+
+The outcome model refit leave-one-game-out on the third run's own measurements: 384 right of 393 called (420 shots found by the refit's matching), AUC 0.989. Shipped: 379 of 389 (429 shots); second: 369 of 382 (412). `app/outcome_model.json`, the shipped detector and `models/basketball-rfdetr-fixed.onnx` were not changed.
+
+What the data changes did: the shooter is missing as a player on 160 of the shipped run's 2,404 shooter boxes (second: 371, shipped: 46), and the type calls are level with the shipped detector's (13 gains, 14 losses, where the second had 12 and 25). Lost shots went from 31 to 20 and new false shots from 25 to 19. The make/miss calls did not move with the shipped outcome model (26 lost), as expected: the ball-in-basket class and the fuller ball track were left as they are, and the outcome model is fitted to the shipped detector's. With a model fitted to the new detector the calls are at least as good as the shipped pair's.
+
+On the test splits the third model is like the second on balls, ball-in-basket and broadcast rims. On dataset-v2's test split it finds more of the role classes than the second did (jump-shot 67 of 79 against 63, layup-dunk 26 of 35 against 23, in-possession 27 of 38, the same), still under the shipped model's 76, 34 and 36. Three things on the two fixed test videos are worse than the second model: false balls at empty nets (27 of 340 frames against 6; shipped 135), jump-shot detections on no labeled shooter (87 against 23) and rim detections on no labeled rim (325 against 216; shipped 14).
+
+**Against the goal** (at least the shipped detector on broadcast dev, and the second run's fixed-camera gain): not met with the shipped outcome model. Broadcast: 9 fewer shots found, 31 fewer found and called right, 6 more false shots; none of the differences in found, type or false shots is beyond chance on its own (p 0.15, 1.0, 0.38), the make/miss one is. Fixed: the gain over the shipped detector holds (40 found against 39, 34 called right against 32, no false shot against 3) and is one shot short of the second run's. What still blocks it: the shot code and the outcome model read a ball-in-basket class and a ball track that are sharper than the ones they were tuned on. That is downstream of the detector; the outcome refit alone closes the make/miss gap, and the shots found (20 lost, 11 gained) and false shots need the same look at the shot code.
