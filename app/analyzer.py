@@ -46,7 +46,7 @@ from app.ball_flight import add_flight_metrics
 from app.camera_tilt import camera_tilt
 from app.ball_select import (CandidateCourtVision, StaticBallFilter, candidates_from as ball_candidates_from,
                              enabled as static_ball_filter_enabled, select as select_ball)
-from app.pose import EXPORT_SHAPES, CoreMLPose, TorchPose, export_path
+from app.pose import EXPORT_SHAPES, REQUIRED_EXPORTS, CoreMLPose, TorchPose, export_path
 from app.speed import MEASURED_PROFILES, Pace, Speed, resolve as resolve_speed
 from app.form_match import match as match_players
 from app.form_loop import DetectionMemo, DetectorPool, IdleSchedule, form_frames
@@ -176,7 +176,8 @@ def _game_pose_model(name: str, loaded: list[str] | None = None
     if request == "torch":
         return path, torch_pose, None
     exports = {size: export_path(ROOT / "models", name, size) for size in EXPORT_SHAPES}
-    missing = [p.name for p in exports.values() if not p.exists()]
+    missing = [exports[size].name for size in REQUIRED_EXPORTS if not exports[size].exists()]
+    exports = {size: p for size, p in exports.items() if p.exists()}
     if missing:
         reason = f"Core ML pose exports not found ({', '.join(missing)}); run scripts/export_pose_coreml.py."
         if request == "coreml":
@@ -1955,6 +1956,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                         "pose_images": court_vision.pose_images if court_vision else None,
                         "auto_side_pose_images": court_vision.auto_side_pose_images if court_vision else None,
                         "player_view_frames": court_vision.player_view_frames if court_vision else None,
+                        "near_ball_crop_frames": court_vision.near_ball_crop_frames if court_vision else None,
+                        "ball_view_frames": court_vision.ball_view_frames if court_vision else None,
                         "player_view_mean_zoom": round(court_vision.player_view_zoom / court_vision.player_view_frames, 3)
                                                  if court_vision and court_vision.player_view_frames else None,
                         "ball_crop_overlap_frames": court_vision.ball_crop_overlap_frames if court_vision else None,

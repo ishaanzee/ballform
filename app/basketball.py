@@ -181,11 +181,16 @@ class BasketballDetector:
         logits = next(value for value in outputs if value.shape[-1] == 11)
         return decode(boxes, logits)
 
-    def detect_batch(self, frames):
-        """Detect several images (e.g. the two side crops) in one GPU call when the backend allows it."""
+    def detect_batch(self, frames, size=None):
+        """Detect several images (e.g. the two side crops) in one GPU call when the backend allows it.
+
+        ``size`` is the model input's side in pixels where the fast backend can change it (a
+        small crop read at its own resolution); the other backends read every image at 640.
+        """
         if self._fast is not None and 1 <= len(frames) <= 3:
             try:
-                boxes, logits = self._fast.raw_batch(list(frames))
+                boxes, logits = (self._fast.raw_batch(list(frames), size=size) if size
+                                 else self._fast.raw_batch(list(frames)))
                 return [decode(boxes[i:i + 1], logits[i:i + 1]) for i in range(len(frames))]
             except Exception as exc:
                 self._fast_failed(exc)

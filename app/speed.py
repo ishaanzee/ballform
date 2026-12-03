@@ -14,7 +14,7 @@ import os
 from dataclasses import asdict, dataclass, replace
 
 ENV, LEVERS_ENV = "BALLFORM_SPEED", "BALLFORM_SPEED_LEVERS"
-POSE_VIEWS = {"all", "full", "sides", "auto", "players"}
+POSE_VIEWS = {"all", "full", "sides", "auto", "players", "players+ball"}
 # Adaptive rate: full rate is kept this long after the ball was last in play.
 HOLD_S = .3
 # The detector's shot classes that mean a shot is being taken or arriving (not shot-block).
@@ -33,13 +33,15 @@ class Speed:
     idle_fps: float | None = None
     # Pose passes per frame: "all" (full view and both side crops), "full", "sides", or "auto"
     # (the full view, then the side crops holding a detector player box it left without a pose),
-    # or "players" (one crop fitted around the players the detector boxed).
+    # "players" (one crop fitted around the players the detector boxed), or "players+ball"
+    # (that and a small source-resolution crop where the ball is).
     pose_views: str = "all"
     # Analyzed frames in a row without a confident full-frame ball before the detector reads
     # the side crops: 1 is every such frame, 0 never.
     side_ball_after: int = 1
     # Side crops the detector reads on such a frame: "both", or "one" (the crop holding the
-    # ball's predicted position, else a hoop the full frame boxed, else the two in turn).
+    # ball's predicted position, else a hoop the full frame boxed, else the two in turn), or
+    # "near" (a small source-resolution crop at the predicted position, else as "one").
     side_ball_crops: str = "both"
     # Fixed cameras: source-resolution detector crops at the hoop and the predicted ball.
     native_crops: bool = True
@@ -103,8 +105,8 @@ def resolve(name: str | None = None, profile: str = "moving") -> Speed:
         overrides[key] = _parse(key, value)
     if overrides:
         speed = replace(speed, **overrides)
-    if speed.side_ball_crops not in {"both", "one"}:
-        raise ValueError("side_ball_crops must be 'both' or 'one'.")
+    if speed.side_ball_crops not in {"both", "one", "near"}:
+        raise ValueError("side_ball_crops must be 'both', 'one' or 'near'.")
     if speed.pose_views not in POSE_VIEWS:
         raise ValueError(f"pose_views must be one of: {', '.join(sorted(POSE_VIEWS))}.")
     if speed.analyzed_fps <= 0 or (speed.idle_fps is not None and speed.idle_fps <= 0) or speed.side_ball_after < 0:

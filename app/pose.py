@@ -8,7 +8,10 @@ import numpy as np
 
 # Fixed input shape (h, w) per requested size, matching Ultralytics' rect letterbox
 # for 16:9 full frames at 1280 and the 60%-width side crops at 960.
-EXPORT_SHAPES = {1280: (736, 1280), 960: (928, 960)}
+EXPORT_SHAPES = {1280: (736, 1280), 960: (928, 960), 640: (608, 640)}
+# The exports the Core ML backend cannot do without; 640 (a 16:15 crop read at its own
+# resolution, the second "players" view) is used when its file exists.
+REQUIRED_EXPORTS = (1280, 960)
 # People the pose model is at least POSE_CONF sure of are kept on any footage. The backends
 # report people down to POSE_CONF_FLOOR: a shooter stretched at the rim, in the air or half
 # hidden behind a defender comes out at 0.1-0.3, and on broadcast footage the basketball
