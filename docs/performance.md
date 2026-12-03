@@ -366,3 +366,57 @@ Three reruns of `eval/labels.csv` (344 clips, 484 shots), each paired shot by sh
 
 - **Faster fp32 matmul kernels**: a custom matmul 5-10% faster than MLX's on the model's shapes with bias, GELU, residual + LayerNorm and the head transpose fused in, about 1.5 ms a call (30.1 to 28.4 ms, alternated on a shared GPU; 8% at batch 3). Raw outputs move by up to 1.2e-3 in a logit; no shot, outcome, type or false shot changed on the dev set (0 gains, 0 losses on every metric). They are kernelopt's default now. Where the time goes and the GPU's ceiling (6.1 TFLOPS with no memory traffic, against 4.2-4.7 in the model's matmuls) are in kernelopt's README and `rfdetr/op_profile.py`, `rfdetr/peak_probe.py`.
 - **fp16** is about 12% faster a call (24.9 against 28.2 ms in kernelopt's benchmark) and finds the same 430 shots, but every other change went the wrong way: make/miss 1 gain and 4 losses (p 0.38), 3 more false shots (p 0.25), 1 shot type lost. None is significant on its own. It stays off by default and is not part of any speed setting.
+
+## pose and lost-ball crops as levers (2026-12-03)
+
+Where a default game job's frame loop went, warm, M3 Pro: pose cost about twice the detector.
+Each frame read three large pose images (full frame and left crop on the Neural Engine, 42 ms
+for the pair because the Neural Engine does not run two at once; right crop on the GPU, 16 ms)
+beside one 28 ms detector call, plus two side detector crops (54 ms batched) on the roughly
+27% of frames with no ball in the full frame.
+
+Levers, all off by default (`BALLFORM_SPEED_LEVERS`):
+
+- `pose_views=players`: one pose crop fitted to the players the detector boxed, shaped to one
+  of the two exports, started on the detector's read-ahead thread.
+- `side_ball_crops=one`: one side crop for a lost ball (the predicted ball's side, else a
+  hoop's side, else the two in turn).
+- `pose_views=players+ball`: adds a 608x640 pose crop at the ball (needs
+  `models/yolo26s-pose-608x640-fp16.onnx`).
+- `side_ball_crops=near`: one 448 px source-resolution detector crop at the predicted ball
+  (needs a detector port that takes other input sizes; branch `varres` of the port).
+
+Frame loop, seconds, a 10 s broadcast clip / a 7 s fixed-camera clip:
+
+| | broadcast | fixed |
+|---|---|---|
+| default | 19.6 | 18.5 |
+| players | 13.6 | 13.4 |
+| players, one | 11.8 | 11.3 |
+| players+ball, near | 9.4 | 8.8 |
+
+Dev sets, paired against the default (broadcast 484 shots, fixed 44):
+
+| | found | found and called right | shot type right | false shots |
+|---|---|---|---|---|
+| broadcast: players, one | 430 -> 426 | 414 -> 408 (+5/-11, p 0.21) | 348 -> 339 of 411 (p 0.14) | 40 -> 35 |
+| broadcast: players+ball, near | 430 -> 419 | 414 -> 392 (+5/-27, p <0.001) | 342 -> 330 of 402 | 40 -> 44 |
+| fixed: players, one | 41 -> 42 | 35 -> 36 | 32 -> 28 of 40 (p 0.125) | 1 -> 0 |
+| fixed: players+ball, near | 41 -> 42 | 35 -> 34 | 31 -> 30 of 39 | 1 -> 0 |
+
+What was decided:
+
+- `players, one` is about 1.6x on the frame loop. Nothing it costs is significant, but every
+  count that moved on broadcast moved down except false shots, so it stays a lever, not the
+  default. Not scored on the blind sets.
+- `near` is rejected. On the 98 broadcast clips it changed, alone it took found-and-called-right
+  from 145 to 129. Cause (branch `near-diag`): the small crop finds the same ball with a
+  different confidence or a box a few pixels off (13 of 21 regressions; scoring cuts at 0.45),
+  or keeps re-finding a false object the track was sitting on (3). A gated variant
+  (`near-sure`) scores like `one` and is 1-6% faster than it; not adopted.
+- `players+ball` did not recover what `players` lost (145 -> 140 against 145 -> 139 on those
+  clips) and costs a second pose read.
+- Form mode with a smaller detector input (branch `form-detector-size`,
+  `BALLFORM_FORM_DETECTOR_SIZE`): up to 1.9x at 384, but even 576 moves the release on half the
+  shots and the elbow angle by a median 4.7 degrees. Stays at 640; table in
+  `docs/form-validation.md` on that branch.
