@@ -198,7 +198,7 @@ class CandidateCourtVision(vision.CourtVision):
         self.static_choice_frames = 0
 
     def start(self, frame, frame_no, time_s, previous_ball=None, prior_ball=None,
-              prefetched_objects=None, rims=()):
+              prefetched_objects=None, rims=(), begun_pose=None):
         """vision.CourtVision.start; ``rims`` are extra hoop boxes (normalized xyxy) for the filter."""
         if not isinstance(self.ball_model, vision.BasketballDetector):
             job = super().start(frame, frame_no, time_s, previous_ball, prior_ball, prefetched_objects)
@@ -229,7 +229,7 @@ class CandidateCourtVision(vision.CourtVision):
                 passed = [o for k, o in enumerate(objects) if k not in hidden]
                 self.forced_side_crop_frames += 1
         job = super().start(frame, frame_no, time_s, previous_ball, prior_ball,
-                            prefetched_objects=passed, rims=rims)
+                            prefetched_objects=passed, rims=rims, begun_pose=begun_pose)
         job.plain, job.all_objects, job.filter_hoops, job.no_choice = False, objects, hoops, skipped
         return job
 

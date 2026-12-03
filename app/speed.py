@@ -14,7 +14,7 @@ import os
 from dataclasses import asdict, dataclass, replace
 
 ENV, LEVERS_ENV = "BALLFORM_SPEED", "BALLFORM_SPEED_LEVERS"
-POSE_VIEWS = {"all", "full", "sides", "auto"}
+POSE_VIEWS = {"all", "full", "sides", "auto", "players"}
 # Adaptive rate: full rate is kept this long after the ball was last in play.
 HOLD_S = .3
 # The detector's shot classes that mean a shot is being taken or arriving (not shot-block).
@@ -32,7 +32,8 @@ class Speed:
     # Rate while the ball is not in play (``in_play``); None analyzes every frame at analyzed_fps.
     idle_fps: float | None = None
     # Pose passes per frame: "all" (full view and both side crops), "full", "sides", or "auto"
-    # (the full view, then the side crops holding a detector player box it left without a pose).
+    # (the full view, then the side crops holding a detector player box it left without a pose),
+    # or "players" (one crop fitted around the players the detector boxed).
     pose_views: str = "all"
     # Analyzed frames in a row without a confident full-frame ball before the detector reads
     # the side crops: 1 is every such frame, 0 never.

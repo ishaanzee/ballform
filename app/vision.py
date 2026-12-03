@@ -66,6 +66,42 @@ def regions(width: int, height: int, tiled: bool):
         yield (width - crop_width, 0, width, height)
 
 
+def players_region(objects, width: int, height: int):
+    """One pose crop holding every player the detector boxed: ((x1, y1, x2, y2), size) or None.
+
+    The crop has the shape of one of the two pose exports (16:9 read at 1280, 16:15 read at
+    960), whichever shows the players larger, so it runs on Core ML like the fixed views. None
+    when the frame is not 16:9 (the exports fit no crop of it) or no player is boxed.
+    """
+    if pose_settings.letterbox_shape(height, width, 1280) != pose_settings.EXPORT_SHAPES[1280]:
+        return None
+    boxes = [box for cls, conf, box in objects if cls in PLAYER_CLASSES and conf >= .4]
+    if not boxes:
+        return None
+    # Room for raised arms and the ball above a shooter, and for limbs outside a tight box.
+    x1 = min(b[0] for b in boxes) * width - .04 * width
+    x2 = max(b[2] for b in boxes) * width + .04 * width
+    y1 = min(b[1] for b in boxes) * height - .08 * height
+    y2 = max(b[3] for b in boxes) * height + .03 * height
+    x1, y1, x2, y2 = max(0., x1), max(0., y1), min(float(width), x2), min(float(height), y2)
+    best = None
+    for across, down, size, least in ((16, 9, 1280, 864), (16, 15, 960, 640)):
+        # Whole multiples of 16 px wide, so the height is whole and the letterbox is the export's.
+        crop_w = max(least, int(np.ceil(max(x2 - x1, (y2 - y1) * across / down) / 16)) * 16)
+        crop_w = min(crop_w, width // 16 * 16, height * across // down // 16 * 16)
+        crop_h = crop_w * down // across
+        if crop_w < x2 - x1 - 1 or crop_h < y2 - y1 - 1:
+            continue
+        if pose_settings.letterbox_shape(crop_h, crop_w, size) != pose_settings.EXPORT_SHAPES[size]:
+            continue
+        zoom = size / crop_w
+        if best is None or zoom > best[0]:
+            left = int(round(min(max((x1 + x2 - crop_w) / 2, 0), width - crop_w)))
+            top = int(round(min(max((y1 + y2 - crop_h) / 2, 0), height - crop_h)))
+            best = (zoom, (left, top, left + crop_w, top + crop_h), size)
+    return best and (best[1], best[2])
+
+
 def iou(a, b):
     intersection = max(0., min(a[2], b[2]) - max(a[0], b[0])) * max(0., min(a[3], b[3]) - max(a[1], b[1]))
     union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - intersection
@@ -199,6 +235,10 @@ class CourtVision:
         # the "auto" views added for players the full view missed.
         self.ball_missing_run = 0
         self.auto_side_pose_images = 0
+        # Frames whose pose ran on one crop fitted to the players ("players" views), and the
+        # sum of those crops' scale (model pixels per source pixel).
+        self.player_view_frames = 0
+        self.player_view_zoom = 0.
         self.raw_people = 0
         self.timing_seconds = {"total": 0.0, "pose": 0.0, "ball": 0.0, "pose_wait": 0.0}
         self.pose_predict_calls = 0
@@ -212,6 +252,9 @@ class CourtVision:
         # One worker each: the full view and the side crops on the Neural Engine, and the
         # side crop that goes to the GPU (_start_pose).
         self._pose_workers: dict[str, ThreadPoolExecutor] = {}
+        if self.speed.pose_views == "players":
+            # Made here: begin_pose() asks for them from another thread.
+            self._pose_worker("full"), self._pose_worker("side")
         self.parallel_pose_frames = 0
         # Full-frame player-in-possession boxes for the last detect() call, and
         # detector players left without a kept pose (occluded, off-court or unposed).
@@ -333,6 +376,10 @@ class CourtVision:
         if on_gpu:
             futures.append(self._pose_worker("gpu").submit(self._timed_pose, crops[-1], sizes[-1], True))
 
+        return self._collect_pose(futures, on_gpu)
+
+    def _collect_pose(self, futures, on_gpu=False):
+        """A call that waits for pose passes begun on the workers and gives their results."""
         def results():
             done = [future.result() for future in futures]
             self.parallel_pose_frames += on_gpu
@@ -341,6 +388,28 @@ class CourtVision:
             self.pose_images += len(done)
             return [data for data, _ in done]
         return results
+
+    def begin_pose(self, frame, objects):
+        """Start a frame's pose pass as soon as its detector objects are known, ahead of start().
+
+        Only the "players" views can: their crop depends on the frame's own detections and on
+        nothing the frames before it showed. Called on the detector's read-ahead thread;
+        returns (region, size, future) for start(), or None when start() should choose.
+        """
+        if self.speed.pose_views != "players" or objects is None:
+            return None
+        if self.profile == "moving" and not any(cls in PLAYER_CLASSES and conf >= .4 for cls, conf, _ in objects):
+            return None  # start() skips this frame
+        height, width = frame.shape[:2]
+        fitted = players_region(objects, width, height)
+        if fitted is None:
+            return None
+        (x1, y1, x2, y2), size = fitted
+        crop = frame[y1:y2, x1:x2]
+        if not self._pose_exported([crop], [size]):
+            return None
+        worker = self._pose_worker("full" if size == self.imgsz else "side")
+        return fitted[0], size, worker.submit(self._timed_pose, crop, size)
 
     def detect(self, frame, frame_no, time_s, previous_ball=None, prior_ball=None,
                prefetched_objects=None, rims=()):
@@ -353,7 +422,7 @@ class CourtVision:
                                       prefetched_objects=prefetched_objects, rims=rims))
 
     def start(self, frame, frame_no, time_s, previous_ball=None, prior_ball=None,
-              prefetched_objects=None, rims=()):
+              prefetched_objects=None, rims=(), begun_pose=None):
         """Begin detect() for one frame: choose the detector crops and start them and the pose
         passes on their worker threads. finish() waits for them and returns what detect() does.
 
@@ -423,10 +492,24 @@ class CourtVision:
         if views == "auto" and basketball_objects is None:
             views = "all"  # no detector boxes to say whom the full view missed
         pose_regions = {"all": all_regions, "sides": all_regions[1:]}.get(views, all_regions[:1])
-        crops = [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in pose_regions]
         sizes = [self.imgsz if region == all_regions[0] else 960 for region in pose_regions]
+        if views == "players":
+            # One crop around the players the detector boxed, in place of the three fixed views.
+            fitted = (begun_pose[:2] if begun_pose is not None else
+                      players_region(basketball_objects, width, height) if basketball_objects is not None else None)
+            if fitted is None:
+                views, pose_regions = "all", all_regions
+                sizes = [self.imgsz] + [960] * (len(all_regions) - 1)
+            else:
+                pose_regions, sizes = [fitted[0]], [fitted[1]]
+                self.player_view_frames += 1
+                self.player_view_zoom += fitted[1] / (fitted[0][2] - fitted[0][0])
+        crops = [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in pose_regions]
         gpu_busy = side_ball_future is not None
-        job.pose = self._start_pose(crops, gpu_busy, sizes)
+        if views == "players" and begun_pose is not None:
+            job.pose = self._collect_pose([begun_pose[2]])
+        else:
+            job.pose = self._start_pose(crops, gpu_busy, sizes)
         job.frame, job.views, job.all_regions, job.gpu_busy = frame, views, all_regions, gpu_busy
         job.pose_regions, job.crops, job.sizes, job.side_regions, job.side_ball_future = (
             pose_regions, crops, sizes, side_regions, side_ball_future)

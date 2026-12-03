@@ -254,9 +254,9 @@ def test_frame_feed_gives_sampled_frames_in_order_with_their_conversions_and_det
         feed.close()
     assert [(number, int(frame[0, 0, 0]), objects) for number, frame, objects, *_ in rows] == [
         (0, 0, [0]), (2, 2, [20]), (4, 4, [40]), (6, 6, [60])]
-    assert all(seconds >= 0 for _, _, _, seconds, _, _ in rows) and set(waits) == {0, 2, 4, 6}
+    assert all(seconds >= 0 for _, _, _, seconds, _, _, _ in rows) and set(waits) == {0, 2, 4, 6}
     import cv2
-    for _, frame, _, _, gray, lab in rows:
+    for _, frame, _, _, gray, lab, _ in rows:
         assert np.array_equal(gray, cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
         assert np.array_equal(lab, cv2.cvtColor(frame, cv2.COLOR_BGR2LAB))
 
@@ -266,7 +266,7 @@ def test_frame_feed_without_a_detector_reads_only_a_few_frames_ahead():
     feed = _FrameFeed(capture, 1, ahead=2)
     frames = iter(feed)
     first = next(frames)
-    assert first[0] == 0 and first[2:] == (None, 0.0, None, None)
+    assert first[0] == 0 and first[2:] == (None, 0.0, None, None, None)
     time.sleep(.1)
     assert capture.index <= 5  # the one taken, two queued, one in the reader's hand
     feed.close()

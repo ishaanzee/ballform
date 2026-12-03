@@ -961,8 +961,11 @@ class _FrameFeed:
 
     def __init__(self, capture, stride: int, detector=None, executor=None,
                  prefetch_waits: dict[int, float] | None = None, gray: bool = False, lab: bool = False,
-                 ahead: int = 2, windows: list[tuple[int, int]] | None = None):
+                 ahead: int = 2, windows: list[tuple[int, int]] | None = None, after_detect=None):
         self.capture, self.stride, self.detector, self.executor = capture, stride, detector, executor
+        # Called on the detector's thread with (frame, objects) as soon as a frame is detected;
+        # what it returns is handed on with the frame (the pose pass begun from those objects).
+        self.after_detect = after_detect
         self.windows = windows
         self.prefetch_waits, self.gray, self.lab = prefetch_waits, gray, lab
         self._queue: queue.Queue = queue.Queue(maxsize=ahead)
@@ -972,7 +975,9 @@ class _FrameFeed:
 
     def _detect_timed(self, frame):
         started = time.perf_counter()
-        return self.detector.detect(frame), time.perf_counter() - started
+        objects = self.detector.detect(frame)
+        seconds = time.perf_counter() - started
+        return objects, seconds, self.after_detect(frame, objects) if self.after_detect else None
 
     def _put(self, item) -> None:
         while not self._stop.is_set():
@@ -1016,13 +1021,13 @@ class _FrameFeed:
             if isinstance(item, BaseException):
                 raise item
             source_frame, frame, future, gray, lab = item
-            objects, seconds = None, 0.0
+            objects, seconds, begun = None, 0.0, None
             if future is not None:
                 wait_started = time.perf_counter()
-                objects, seconds = future.result()
+                objects, seconds, begun = future.result()
                 if self.prefetch_waits is not None:
                     self.prefetch_waits[source_frame] = time.perf_counter() - wait_started
-            yield source_frame, frame, objects, seconds, gray, lab
+            yield source_frame, frame, objects, seconds, gray, lab, begun
 
     def close(self) -> None:
         """Stop the reader; call before releasing the capture or shutting the executor down."""
@@ -1575,7 +1580,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         elif court_vision and pipeline_depth >= 3 and not pace.active:
             # Decoding, the gray and Lab conversions and the detector run ahead on other threads.
             frames = _FrameFeed(capture, stride, prefetch_detector, prefetch_executor, prefetch_waits,
-                                gray=True, lab=True, windows=frame_windows)
+                                gray=True, lab=True, windows=frame_windows,
+                                after_detect=court_vision.begin_pose)
             resources.callback(frames.close)
         elif court_vision and pipeline_depth >= 3:
             # A speed setting chooses the frames from what the earlier ones showed (speed.Pace),
@@ -1657,7 +1663,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                 prefetched_frames += 1
                 prefetch_ball_seconds += prefetch_seconds
             time_s = frame_no / fps
-            gray, lab = prepared or (None, None)
+            gray, lab, begun_pose = prepared or (None, None, None)
             if gray is None:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             if frame_windows and next_window < len(frame_windows) and frame_no >= frame_windows[next_window][0]:
@@ -1708,7 +1714,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                 entry = {"frame": frame_no, "time_s": time_s, "image": frame, "gray": gray, "lab": lab,
                          "previous_gray": previous_gray, "frame_rim": frame_rim, "hoops": hoops,
                          "job": court_vision.start(frame, frame_no, time_s, previous_ball, prior_ball,
-                                                   prefetched_objects=prefetched_objects, rims=hoops)}
+                                                   prefetched_objects=prefetched_objects, rims=hoops,
+                                                   **({"begun_pose": begun_pose} if begun_pose else {}))}
                 loop_seconds["vision_start"] += time.perf_counter() - after_cut
                 previous_gray = gray
                 if waiting:
@@ -1947,6 +1954,9 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                         "pose_predict_calls": court_vision.pose_predict_calls if court_vision else None,
                         "pose_images": court_vision.pose_images if court_vision else None,
                         "auto_side_pose_images": court_vision.auto_side_pose_images if court_vision else None,
+                        "player_view_frames": court_vision.player_view_frames if court_vision else None,
+                        "player_view_mean_zoom": round(court_vision.player_view_zoom / court_vision.player_view_frames, 3)
+                                                 if court_vision and court_vision.player_view_frames else None,
                         "ball_crop_overlap_frames": court_vision.ball_crop_overlap_frames if court_vision else None,
                         "parallel_pose_frames": court_vision.parallel_pose_frames if court_vision else None,
                         "prefetched_full_ball_frames": prefetched_frames},
