@@ -234,6 +234,7 @@ class CourtVision:
         # Analyzed frames in a row without a confident full-frame ball, and the pose passes
         # the "auto" views added for players the full view missed.
         self.ball_missing_run = 0
+        self.one_side_turn = 0
         self.auto_side_pose_images = 0
         # Frames whose pose ran on one crop fitted to the players ("players" views), and the
         # sum of those crops' scale (model pixels per source pixel).
@@ -284,6 +285,23 @@ class CourtVision:
                 self.rims.append((conf, box))
                 added = True
         self.native_rim_frames += added
+
+    def _one_side(self, side_regions, rims, width, previous_ball, prior_ball, frame_no, time_s):
+        """The one side crop to read for a ball the full frame missed.
+
+        The crop the ball's predicted position is deepest inside while the ball was seen in
+        the last 0.3 s; otherwise the crop holding the surest hoop the full frame boxed (a
+        shot ends there); otherwise the two crops take turns.
+        """
+        self.one_side_turn += 1
+        prediction = native_crops.predicted_ball(previous_ball, prior_ball, frame_no, time_s)
+        x = prediction[0] if prediction is not None else None
+        if x is None and rims:
+            box = max(rims)[1]
+            x = (box[0] + box[2]) / 2
+        if x is None:
+            return side_regions[self.one_side_turn % 2]
+        return max(side_regions, key=lambda r: min(x * width - r[0], r[2] - x * width))
 
     def _detect_basketball_objects(self, frame):
         started = time.perf_counter()
@@ -464,6 +482,8 @@ class CourtVision:
         after = self.speed.side_ball_after
         side_regions = (list(regions(width, height, True))[1:]
                         if self.tiled and ball_missing and after and self.ball_missing_run >= after else [])
+        if len(side_regions) == 2 and self.speed.side_ball_crops == "one":
+            side_regions = [self._one_side(side_regions, job.rims, width, previous_ball, prior_ball, frame_no, time_s)]
         side_ball_future = None
         if side_regions or native_plan:
             if self._ball_executor is None:
@@ -474,7 +494,8 @@ class CourtVision:
                     crops = [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in side_regions]
                     found = [(*region, objects) for region, objects
                              in zip(side_regions, self._detect_basketball_batch(crops))]
-                    kinds = [native_crops.SIDE_LEFT, native_crops.SIDE_RIGHT][:len(found)]
+                    kinds = [native_crops.SIDE_LEFT if region[0] == 0 else native_crops.SIDE_RIGHT
+                             for region in side_regions]
                 # A side crop that found the ball leaves only the crops wanted for the rim.
                 ball_found = any(cls in BALL_CLASSES and conf >= FOUND_BALL_CONF
                                  for *_, objects in found for cls, conf, _ in objects)

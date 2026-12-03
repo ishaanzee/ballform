@@ -38,6 +38,9 @@ class Speed:
     # Analyzed frames in a row without a confident full-frame ball before the detector reads
     # the side crops: 1 is every such frame, 0 never.
     side_ball_after: int = 1
+    # Side crops the detector reads on such a frame: "both", or "one" (the crop holding the
+    # ball's predicted position, else a hoop the full frame boxed, else the two in turn).
+    side_ball_crops: str = "both"
     # Fixed cameras: source-resolution detector crops at the hoop and the predicted ball.
     native_crops: bool = True
 
@@ -100,6 +103,8 @@ def resolve(name: str | None = None, profile: str = "moving") -> Speed:
         overrides[key] = _parse(key, value)
     if overrides:
         speed = replace(speed, **overrides)
+    if speed.side_ball_crops not in {"both", "one"}:
+        raise ValueError("side_ball_crops must be 'both' or 'one'.")
     if speed.pose_views not in POSE_VIEWS:
         raise ValueError(f"pose_views must be one of: {', '.join(sorted(POSE_VIEWS))}.")
     if speed.analyzed_fps <= 0 or (speed.idle_fps is not None and speed.idle_fps <= 0) or speed.side_ball_after < 0:
