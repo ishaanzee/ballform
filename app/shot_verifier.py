@@ -8,6 +8,7 @@ Trained on broadcast clips, it is applied to a camera following play only.
 Trained by scripts/train_shot_verifier.py on the dev labels. Off by default: once the
 false-shot rules of 2026-11-06 were in, it dropped no shot held out (leave-one-game-out
 AUC 0.76). Set BALLFORM_SHOT_VERIFIER=1 to turn it on; retrain it when there are more labels.
+With the wide-input detector its own model (shot_verifier-wide.json) is on unless set to 0.
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from app.outcome_model import GBM, MADE, SEEN
+from app.outcome_model import GBM, MADE, SEEN, detector_models, model_file
 from app.scoring import _rim_at
 
 MODEL_PATH = Path(__file__).with_name("shot_verifier.json")
@@ -40,7 +41,12 @@ FEATURES = (
 
 
 def enabled() -> bool:
-    return os.environ.get("BALLFORM_SHOT_VERIFIER", "0") == "1"
+    """BALLFORM_SHOT_VERIFIER=1 or 0. Unset, it is off for the shipped detector and on with the models
+    fitted for the wide-input one (shot_verifier-wide.json), whose fuller ball track makes more false
+    shots: each half of the dev clips checked by a verifier trained on the other half, 52 false shots
+    became 42 for one real shot dropped (docs/detector-finetune.md)."""
+    switch = os.environ.get("BALLFORM_SHOT_VERIFIER")
+    return switch == "1" if switch is not None else bool(detector_models())
 
 
 class Verifier:
@@ -146,7 +152,7 @@ def kept_shots(shots, features: list[dict], profile: str = "moving", model: Veri
     if profile != "moving":
         return list(range(len(shots)))
     if model is None and enabled():
-        model = load_model()
+        model = load_model(str(model_file(MODEL_PATH, profile)))
     if model is None or not shots:
         return list(range(len(shots)))
     kept = [i for i, value in enumerate(model.p_real(features)) if value >= model.threshold]

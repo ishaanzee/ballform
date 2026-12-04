@@ -396,3 +396,36 @@ What the data changes did: the shooter is missing as a player on 160 of the ship
 On the test splits the third model is like the second on balls, ball-in-basket and broadcast rims. On dataset-v2's test split it finds more of the role classes than the second did (jump-shot 67 of 79 against 63, layup-dunk 26 of 35 against 23, in-possession 27 of 38, the same), still under the shipped model's 76, 34 and 36. Three things on the two fixed test videos are worse than the second model: false balls at empty nets (27 of 340 frames against 6; shipped 135), jump-shot detections on no labeled shooter (87 against 23) and rim detections on no labeled rim (325 against 216; shipped 14).
 
 **Against the goal** (at least the shipped detector on broadcast dev, and the second run's fixed-camera gain): not met with the shipped outcome model. Broadcast: 9 fewer shots found, 31 fewer found and called right, 6 more false shots; none of the differences in found, type or false shots is beyond chance on its own (p 0.15, 1.0, 0.38), the make/miss one is. Fixed: the gain over the shipped detector holds (40 found against 39, 34 called right against 32, no false shot against 3) and is one shot short of the second run's. What still blocks it: the shot code and the outcome model read a ball-in-basket class and a ball track that are sharper than the ones they were tuned on. That is downstream of the detector; the outcome refit alone closes the make/miss gap, and the shots found (20 lost, 11 gained) and false shots need the same look at the shot code.
+
+### shot code and learned models for the wide-input detector (2026-12-04)
+
+Work on saved measurements only (`eval/staging/speed/efficiency/wide-shotcode`), replayed with the shipped detector's run beside the wide one's. The 344 dev clips were split in two by the first hex digit of md5(job id); causes were looked for and changes chosen on the even half (180 clips, 243 shots) and the odd half (164 clips, 241 shots) was scored once at the end.
+
+**Causes on the even half** (wide against shipped, same code: 8 shots lost and 6 gained, 12 new false shots and 11 gone, 8 type calls lost and 6 gained). Each difference was traced to the rule that decided it and to the piece of detector output that undoes it when swapped back.
+
+| cause | lost | new false | type lost |
+|---|---|---|---|
+| far hoop not kept: boxed at 0.64 (under the 0.7 kept-by-time cut), or its track starting on the frame the first hoop's ended (1e79, 887d) | 2 | 0 | 0 |
+| ball-in-basket fires at other moments: before the release or at the make it splits one attempt in two or makes a tip of a held ball (64af, 7794, 8af8, 9796, 6eba); missing on an empty-net firing the shipped run used as "reached the basket" (76d9, 9d9b) | 3 | 5 | 3 |
+| fuller ball track: a hand passed in flight, a batted rebound kept as blocked, an arc release 0.4 s early (0ab3, c467, 781d; cd59 not traced further) | 1 | 4 | 2 |
+| hand on the ball after a make the rules did not call (8452, dc46, e93e) | 0 | 3 | 0 |
+| shooter without a pose or contact (ec07, 5213; types 2616, 4504, 6763) | 2 | 0 | 3 |
+
+The same mechanisms run the other way for the 6 gained shots and 11 removed false shots, so on this half only the far hoop and the make/miss call are one-sided.
+
+**Changes.** (1) `HOOP_IN_VIEW_CONFIDENCE` 0.7 to 0.6: the cut encoded the 1280 detector's confidence on a far hoop (0.72; the wide one gives 0.64 to 0.66). (2) Two hoops kept by time may share the one frame of the handover. (3) A make by the learned outcome call ends the possession as one by the rules does (`live_after_makes`). (4) `app/outcome_model-wide.json` and `app/shot_verifier-wide.json`, trained on the wide, wide fast-pose and shipped runs of the dev clips together (`--more-runs`; a game's rows from all three are held out together), used on a camera following play when `BALLFORM_BALL_WIDE_SIZE` is set or `BALLFORM_SHOT_MODELS=wide` (for a replay); the verifier is then on unless `BALLFORM_SHOT_VERIFIER=0`. The shipped pair is untouched and the default.
+
+**Result**, each half scored by models trained on the other half only, against the shipped detector with unchanged code (whose outcome model was trained on these clips, so its called-right count is in-sample):
+
+| | found | found and called right | false shots |
+|---|---|---|---|
+| shipped, unchanged code (in-sample model) | 216 + 214 = 430 | 210 + 204 = 414 | 22 + 18 = 40 |
+| shipped, new code and shipped models | 430 | 414 | 21 + 17 = 38 |
+| shipped, new code, other-half outcome model | 216 + 213 | 192 + 197 = 389 | 22 + 17 |
+| wide before | 214 + 212 = 426 | 198 + 192 = 390 | 23 + 29 = 52 |
+| wide, new code, other-half models, verifier | 215 + 212 = 427 | 190 + 196 = 386 | 18 + 24 = 42 |
+| wide fast pose before | 210 + 213 = 423 | 194 + 193 = 387 | 23 + 29 = 52 |
+| wide fast pose, the same | 212 + 213 = 425 | 189 + 196 = 385 | 16 + 23 = 39 |
+
+(even + odd.) Found is level. Called-right is level with the shipped detector only when both use a model that never saw the clips (386 against 389; leave-one-game-out on all dev: 379 of 427 found against 383 of 429); the 414 is not reached. On the untouched half the wide detector still makes 24 false shots against 18, and without the verifier 29: the 17 new false shots there were not looked at, and nothing found on the even half explains an excess that the even half does not have. Fixed cameras (`eval/fixed.csv`, shipped detector) are unchanged: 41 found, 35 called right, 1 false shot.
+

@@ -1134,3 +1134,18 @@ def find_attempts(shots: list[ShotResult], balls: list[Detection], frames: list[
     for number, shot in enumerate(ordered, 1):
         shot.number = number
     return ordered
+
+
+def live_after_makes(shots: list[ShotResult], fps: float) -> list[int]:
+    """Indices of the shots kept once the learned outcome calls are in. find_attempts drops a
+    "release" within DEAD_BALL_S of a make by the rules' call; the learned model then calls
+    makes the rules left missed or unknown, and the hand on the ball as it falls from those
+    is no more an attempt (e93e: a layup the rules had as missed, then the ball caught in the net)."""
+    kept: list[int] = []
+    for i in sorted(range(len(shots)), key=lambda i: shots[i].release_s):
+        release = round(shots[i].release_s * fps)
+        if any(shots[j].outcome == "made" and shots[j].outcome_frame is not None
+               and 0 <= release - shots[j].outcome_frame <= DEAD_BALL_S * fps for j in kept):
+            continue
+        kept.append(i)
+    return sorted(kept)

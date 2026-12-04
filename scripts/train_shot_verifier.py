@@ -57,10 +57,12 @@ def replay_job(job_id: str, jobs_dir: Path, runs_dir: Path, court_landmarks: Pat
     return [{"release_s": shot.release_s, "features": f} for shot, f in zip(scored["shots"], features)]
 
 
-def collect(label_paths: list[Path], jobs_dir: Path, runs_dir: Path, workers: int) -> list[dict]:
+def collect(label_paths: list[Path], jobs_dir: Path, runs_dir: Path, workers: int,
+            more_runs: list[Path] = ()) -> list[dict]:
     rows = []
     court_landmarks = ROOT / "eval" / "court_landmarks.json"
-    for path in label_paths:
+    # The first label file's clips as run by other detectors or settings: more shots, real and false.
+    for path, runs_dir in [(path, runs_dir) for path in label_paths] + [(label_paths[0], more) for more in more_runs]:
         assert "holdout" not in path.name, "never train on a holdout set"
         by_job: dict[str, list] = {}
         for label in EV.read_labels(path):
@@ -79,9 +81,10 @@ def collect(label_paths: list[Path], jobs_dir: Path, runs_dir: Path, workers: in
                 for match in EV.match_shots(labels, shots, .75):
                     if match.shot is None or match.shot["features"] is None:
                         continue
-                    rows.append({"set": path.stem, "job_id": job, "game": game, "real": int(match.label is not None),
+                    rows.append({"set": path.stem, "runs": runs_dir.name, "job_id": job, "game": game,
+                                 "real": int(match.label is not None),
                                  "release_s": match.shot["release_s"], "features": match.shot["features"]})
-                rows.append({"set": path.stem, "job_id": job, "game": game, "labels": n_labels})
+                rows.append({"set": path.stem, "runs": runs_dir.name, "job_id": job, "game": game, "labels": n_labels})
         print(f"{path.name}: {len(by_job)} clips replayed in {time.time() - started:.0f} s", file=sys.stderr)
     return rows
 
@@ -102,6 +105,9 @@ def main(argv=None) -> int:
     parser.add_argument("--jobs", type=Path, default=ROOT / "data" / "jobs")
     parser.add_argument("--labels", type=Path, default=ROOT / "eval" / "labels.csv")
     parser.add_argument("--fixed", type=Path, default=ROOT / "eval" / "fixed.csv")
+    parser.add_argument("--more-runs", type=Path, nargs="*", default=[],
+                        help="runs of the --labels clips by other detectors or settings, trained on too (a game's "
+                             "shots from every run are held out together); drops are then listed per run")
     parser.add_argument("--rows", type=Path, help="cache of the replayed measurements")
     parser.add_argument("--reuse", action="store_true", help="read --rows instead of replaying")
     parser.add_argument("--out", type=Path, default=MODEL_PATH)
@@ -111,7 +117,7 @@ def main(argv=None) -> int:
     if args.reuse and args.rows and args.rows.exists():
         rows = json.loads(args.rows.read_text())
     else:
-        rows = collect(paths, args.jobs, args.runs, args.workers)
+        rows = collect(paths, args.jobs, args.runs, args.workers, args.more_runs)
         if args.rows:
             args.rows.write_text(json.dumps(rows))
     n_labels = {}
@@ -145,6 +151,13 @@ def main(argv=None) -> int:
                      if (s == args.labels.stem) == (name != "fixed")
                      and (name not in ("fresh 16", "tuned 40") or (g in TOM.FRESH) == (name == "fresh 16")))
         print(f"  {name:<9} labels {labels:3d} predicted {int(mask.sum()):3d} real {int((mask & (y == 1)).sum()):3d} "
+              f"false {int((mask & (y == 0)).sum()):2d} | dropped false {int((drop & (y == 0)).sum()):2d}, "
+              f"dropped real {int((drop & (y == 1)).sum())}")
+    runs = np.array([row.get("runs", "") for row in rows])
+    for name in ([args.runs.name, *(r.name for r in args.more_runs)] if args.more_runs else []):
+        mask = dev & (runs == name)
+        drop = mask & (p < t_shot)
+        print(f"  {name:<9} predicted {int(mask.sum()):3d} real {int((mask & (y == 1)).sum()):3d} "
               f"false {int((mask & (y == 0)).sum()):2d} | dropped false {int((drop & (y == 0)).sum()):2d}, "
               f"dropped real {int((drop & (y == 1)).sum())}")
     print(f"nested thresholds: { {float(t): int((t_shot == t).sum()) for t in sorted(set(t_shot))} }")

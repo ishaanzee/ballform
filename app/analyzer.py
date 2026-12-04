@@ -34,7 +34,7 @@ from app.court_detect import ClipCalibration
 from app.scoring import RimInput, _rim_at, add_pose_reps, analyze_shots, bridge_rim_gaps, classify_view
 from app.outcome_model import call_outcomes, clip_context, outcome_features as outcome_features_of
 from app.shot_verifier import kept_shots, shot_features
-from app.shots import find_attempts, hand_contacts, type_by_distance
+from app.shots import find_attempts, hand_contacts, live_after_makes, type_by_distance
 from app.reid import body_looks, reidentify
 from app.tracking import BallHandlerTracker, HandlerDecision, PoseTracker, jersey_descriptor, stitch_tracks
 from app.rim import (box_iou, detect_fixed_rim, fixed_hoop_candidates, rim_candidates, track_detected_rims,
@@ -1307,7 +1307,13 @@ def score_clip(inputs: dict, output_dir: Path | None, input_path: Path,
         verifier_features = shot_features(shots, scoring_rim, fps, player_frames, observed_balls, contacts,
                                           cut_frames, [m[0] if m else None for m in measured])
         # Learned make/miss call where a rim was known at arrival (BALLFORM_OUTCOME_MODEL=0: rules only).
-        outcome_features = call_outcomes(shots, scoring_rim, normalized_flow, fps, None, measured=measured)
+        outcome_features = call_outcomes(shots, scoring_rim, normalized_flow, fps, None, measured=measured,
+                                         profile=profile)
+        # A make by the learned call ends the possession as one by the rules does.
+        live = live_after_makes(shots, fps)
+        shots = [shots[i] for i in live]
+        outcome_features = [outcome_features[i] for i in live]
+        verifier_features = [verifier_features[i] for i in live]
         # Learned check of each shot, off unless BALLFORM_SHOT_VERIFIER=1: drops the unlikely ones.
         kept = kept_shots(shots, verifier_features, profile)
         shots = [shots[i] for i in kept]
