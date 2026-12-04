@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
+from app import trace
 from app.models import Detection, PoseFrame
 from app.basketball import (BasketballDetector, BALL_CLASSES, PLAYER_CLASSES, POSSESSION_CLASS, REFEREE_CLASS,
                             SHOT_EVENT_CLASSES)
@@ -470,7 +471,8 @@ class CourtVision:
         crops = [frame[y1:y2, x1:x2] for (x1, y1, x2, y2), _ in views]
         if not self._pose_exported(crops, [size for _, size in views]):
             return None
-        return [(region, size, self._pose_worker(self._worker_name(size)).submit(self._timed_pose, crop, size))
+        return [(region, size, self._pose_worker(self._worker_name(size)).submit(
+                    trace.wrap(self._timed_pose, "pose", trace.frame()), crop, size))
                 for (region, size), crop in zip(views, crops)]
 
     def _worker_name(self, size):
@@ -564,7 +566,7 @@ class CourtVision:
                               in zip(wanted, self._detect_basketball_batch(crops))]
                     kinds += [kind for kind, _ in wanted]
                 return found, kinds
-            side_ball_future = self._ball_executor.submit(detect_crops)
+            side_ball_future = self._ball_executor.submit(trace.wrap(detect_crops, "side", frame_no))
             self.ball_crop_overlap_frames += bool(side_regions)
         all_regions = list(regions(width, height, self.tiled))
         views = self.speed.pose_views if len(all_regions) > 1 else "all"
@@ -597,7 +599,8 @@ class CourtVision:
         if views in PLAYER_VIEWS and begun_pose is not None:
             job.pose = self._collect_pose([entry[2] for entry in begun_pose])
         elif views in PLAYER_VIEWS:
-            job.pose = self._collect_pose([self._pose_worker(self._worker_name(size)).submit(self._timed_pose, crop, size)
+            job.pose = self._collect_pose([self._pose_worker(self._worker_name(size)).submit(
+                                               trace.wrap(self._timed_pose, "pose", frame_no), crop, size)
                                            for crop, size in zip(crops, sizes)]
                                           ) if self._pose_exported(crops, sizes) else self._start_pose(crops, True, sizes)
         else:
@@ -633,6 +636,7 @@ class CourtVision:
         vouched = basketball_objects is not None and self.profile == "moving"
         wait_started = time.perf_counter()
         pose_results = job.pose()
+        trace.mark("finish.pose_ready", frame_no)
         if views == "auto":
             extra = self._side_views_needed(pose_results[0], basketball_objects, all_regions[1:], width, height)
             if extra:
@@ -679,6 +683,7 @@ class CourtVision:
             wait_started = time.perf_counter()
             side_ball_regions, side_kinds = side_ball_future.result()
             self.side_crop_waits[frame_no] = time.perf_counter() - wait_started
+            trace.mark("finish.side_ready", frame_no)
             ball_regions.extend(side_ball_regions)
             region_kinds.extend(side_kinds)
         self.ball_regions, self.ball_region_kinds = ball_regions, region_kinds

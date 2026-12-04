@@ -1,0 +1,11 @@
+{
+ "solo mlx fp32": [{"kind":"mlx","model":"/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx","name":"mlx32"}],
+ "solo mlx fp16": [{"kind":"mlx","model":"/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx","precision":"fp16","name":"mlx16"}],
+ "solo cml NE": [{"kind":"cml","model":"/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc","units":"NE","name":"cmlNE","warm":90}],
+ "solo cml CPU": [{"kind":"cml","model":"/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc","units":"CPU","name":"cmlCPU"}],
+ "solo cml GPU": [{"kind":"cml","model":"/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc","units":"GPU","name":"cmlGPU","warm":60}],
+ "solo cml ALL": [{"kind":"cml","model":"/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc","units":"ALL","name":"cmlALL","warm":60}],
+ "solo split NE+CPU head": [{"kind":"split","model":"/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-backbone-fp16.mlmodelc","units":"NE","head":"/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-head-fp16.mlmodelc","head_units":"CPU","name":"splitNE","warm":60}],
+ "solo pose NE flat": [{"kind":"pose","model":"/Users/ishaanmehta/Documents/ballform/models/yolo26s-pose-736x1280-fp16.onnx","units":"CPUAndNeuralEngine","name":"poseNE","warm":60}],
+ "solo pose GPU flat": [{"kind":"pose","model":"/Users/ishaanmehta/Documents/ballform/models/yolo26s-pose-736x1280-fp16.onnx","units":"CPUAndGPU","name":"poseGPU","warm":60}]
+}

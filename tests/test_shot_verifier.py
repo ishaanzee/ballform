@@ -72,3 +72,14 @@ def test_shipped_verifier_reads_the_measured_features():
     if model is None:
         pytest.skip("no trained verifier shipped")
     assert set(model.features) <= set(FEATURES) and 0 <= model.threshold < 1
+
+
+def test_verifier_is_on_by_default_only_with_the_wide_detector_models(monkeypatch):
+    from app import shot_verifier
+    for name in ("BALLFORM_SHOT_VERIFIER", "BALLFORM_SHOT_MODELS", "BALLFORM_BALL_WIDE_SIZE"):
+        monkeypatch.delenv(name, raising=False)
+    assert not shot_verifier.enabled()
+    monkeypatch.setenv("BALLFORM_BALL_WIDE_SIZE", "640x384")
+    assert shot_verifier.enabled()
+    monkeypatch.setenv("BALLFORM_SHOT_VERIFIER", "0")
+    assert not shot_verifier.enabled()

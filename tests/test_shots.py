@@ -899,3 +899,14 @@ def test_lone_basket_detection_for_a_ball_let_go_away_from_the_rim_needs_no_rim_
     balls, frames = scene(path, holders, events, {f: 1 for f in range(11)}, n=30)
     shots = find_attempts([], balls, frames, FPS, rim, 1.)
     assert len(shots) == int(found)
+
+
+def test_hand_on_the_ball_right_after_a_learned_make_is_not_an_attempt():
+    def shot(release_s, outcome, outcome_frame=None):
+        return ShotResult(1, 0., release_s, release_s + 1., outcome, 0., [], {}, outcome_frame=outcome_frame)
+    # e93e: the learned model made the layup a make; the rules, which had it missed, kept the catch in the net.
+    shots = [shot(4.4, "missed"), shot(3.9, "made", outcome_frame=round(4. * FPS)), shot(6., "missed"),
+             shot(1., "missed", outcome_frame=round(1.2 * FPS))]
+    assert shots_module.live_after_makes(shots, FPS) == [1, 2, 3]
+    # a dunk still in the hands as it goes through is its own make
+    assert shots_module.live_after_makes([shot(4.1, "made", outcome_frame=round(4. * FPS))], FPS) == [0]

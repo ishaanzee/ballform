@@ -43,6 +43,28 @@ def enabled() -> bool:
     return os.environ.get("BALLFORM_OUTCOME_MODEL", "1") != "0"
 
 
+def detector_models() -> str:
+    """Which detector the learned shot models were fitted for: "" for the shipped one, "wide" for
+    the wide-input detector (BALLFORM_BALL_WIDE_SIZE). Saved measurements do not say which detector
+    made them, so a replay names it with BALLFORM_SHOT_MODELS (wide, or shipped to force the default)."""
+    name = os.environ.get("BALLFORM_SHOT_MODELS")
+    if name is None:
+        name = "wide" if os.environ.get("BALLFORM_BALL_WIDE_SIZE") else ""
+    return "" if name in ("", "shipped") else name
+
+
+def model_file(shipped: Path, profile: str = "moving") -> Path:
+    """The model file beside ``shipped`` fitted for the detector in use (outcome_model-wide.json),
+    for a camera following play; the shipped file otherwise, and on a fixed camera, where no clip
+    has been measured with another detector."""
+    name = detector_models()
+    if name and profile == "moving":
+        fitted = shipped.with_name(f"{shipped.stem}-{name}{shipped.suffix}")
+        if fitted.exists():
+            return fitted
+    return shipped
+
+
 def remember(shot, apex_frame: int, segment, track) -> None:
     """Keep what the rules measured a shot's outcome from (only called with a rim known by
     arrival); read by ``outcome_features``. Not a dataclass field, so never serialized."""
@@ -356,14 +378,15 @@ def outcome_features(shots, rim, net_motion, fps: float, clip: dict) -> list[tup
 
 
 def call_outcomes(shots, rim, net_motion, fps: float, clip: dict | None,
-                  model: OutcomeModel | None = None, measured: list | None = None) -> list[dict | None]:
+                  model: OutcomeModel | None = None, measured: list | None = None,
+                  profile: str = "moving") -> list[dict | None]:
     """Measure every shot (or take ``outcome_features``' result as ``measured``), then, with the
     model on, replace the rules' call where a rim was known at arrival. Returns the per-shot
     features (None where there was no rim)."""
     if measured is None:
         measured = outcome_features(shots, rim, net_motion, fps, clip)
     if model is None and enabled():
-        model = load_model()
+        model = load_model(str(model_file(MODEL_PATH, profile)))
     todo = [(shot, m) for shot, m in zip(shots, measured) if m is not None]
     if model is not None and todo:
         for (shot, (feats, frames)), p in zip(todo, model.p_made([m[0] for _, m in todo])):

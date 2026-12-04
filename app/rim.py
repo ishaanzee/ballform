@@ -21,8 +21,11 @@ MIN_CONFIDENCE = .5
 # Frames held at once while a marked rim is tracked backward (_frames_backward): 41 at 1080p.
 BACKWARD_CHUNK_MB = 256
 # Hoops in view were boxed at 0.8-0.9 on the broadcast clips; a second hoop kept by time
-# on a camera that follows play needs that median confidence (track_detected_rims).
-HOOP_IN_VIEW_CONFIDENCE = .7
+# on a camera that follows play needs a median confidence near that (track_detected_rims).
+# The far hoop at the end of a pan is small and boxed lower: 0.72 by the 1280 detector and
+# 0.64-0.66 by the wide 640x384 one, which lost it at the earlier 0.7 (1e79, 31ac, b22a).
+# One-off boxes that are no hoop sit under 0.6 and are short or overlap the hoop in view.
+HOOP_IN_VIEW_CONFIDENCE = .6
 # Two rim detections in one frame covering this much of the smaller box are
 # one hoop: the ball at the rim gave 0.43 and 0.75 (f6f0, 3e78).
 SAME_HOOP_OVERLAP = .3
@@ -259,8 +262,10 @@ def _confidence(track: list[tuple[int, float, RimBox]]) -> float:
 
 
 def _apart(track, others) -> bool:
-    """True when the track's frames lie wholly before or after each of the other tracks'."""
-    return all(track[-1][0] < other[0][0] or track[0][0] > other[-1][0] for other in others)
+    """True when the track's frames lie before or after each of the other tracks'. They may
+    share the one frame of the handover: a pan that blurs the hoop gives two boxes on a frame,
+    the old track ending on one and the new starting on the other (887d)."""
+    return all(track[-1][0] <= other[0][0] or track[0][0] >= other[-1][0] for other in others)
 
 
 def _static_hoop(dominant: list[tuple[int, float, RimBox]], tracks: list[list[tuple[int, float, RimBox]]],

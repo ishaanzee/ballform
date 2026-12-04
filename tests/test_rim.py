@@ -356,3 +356,16 @@ def test_frames_going_backward_are_read_in_runs_and_are_the_frames_a_seek_gives(
         reference.set(cv2.CAP_PROP_POS_FRAMES, frame)
         assert np.array_equal(image, reference.read()[1]), frame
     reference.release()
+
+
+def test_far_hoop_boxed_less_surely_and_handed_over_on_one_frame_is_kept():
+    # 1e79, 887d (wide-input detector): the far hoop after a pan is small and boxed at 0.64-0.66,
+    # and a blurred handover frame carries both hoops' boxes.
+    detections = {f: [rim(.5 - .004 * f)] for f in range(0, 100)}
+    detections.update({f: [rim(.95 - .003 * (f - 99), conf=.65)] for f in range(99, 240)})
+    detections[99].insert(0, rim(.5 - .004 * 99))
+    rims, stats = track_detected_rims(detections, [], follows_play=True)
+    assert 50 in rims and 200 in rims and stats["hoops_by_time"] == 1
+    weak = {f: [rim(.5 - .004 * f)] for f in range(0, 100)}
+    weak.update({f: [rim(.95 - .003 * (f - 100), conf=.55)] for f in range(100, 130)})
+    assert 120 not in track_detected_rims(weak, [], follows_play=True)[0]

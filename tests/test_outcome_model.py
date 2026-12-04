@@ -149,3 +149,22 @@ def test_the_rules_keep_their_outcome_inputs_only_with_a_rim():
     measured = _shot(track, 0, 1, 8, 10, ("made", .9, [], 7, (4, track[4:], track)), "jump shot", [], {})
     unmeasured = _shot(track, 0, 1, 8, 10, ("unknown", 0., [], None, None), "jump shot", [], {})
     assert "_outcome_inputs" in measured.__dict__ and "_outcome_inputs" not in unmeasured.__dict__
+
+
+def test_models_fitted_for_another_detector_sit_beside_the_shipped_ones(monkeypatch, tmp_path):
+    shipped = tmp_path / "outcome_model.json"
+    wide = tmp_path / "outcome_model-wide.json"
+    shipped.write_text("{}")
+    monkeypatch.delenv("BALLFORM_SHOT_MODELS", raising=False)
+    monkeypatch.delenv("BALLFORM_BALL_WIDE_SIZE", raising=False)
+    assert outcome_model.model_file(shipped) == shipped
+    monkeypatch.setenv("BALLFORM_BALL_WIDE_SIZE", "640x384")
+    assert outcome_model.model_file(shipped) == shipped  # not fitted yet
+    wide.write_text("{}")
+    assert outcome_model.model_file(shipped) == wide
+    assert outcome_model.model_file(shipped, "fixed") == shipped  # never measured on a fixed camera
+    monkeypatch.setenv("BALLFORM_SHOT_MODELS", "shipped")
+    assert outcome_model.model_file(shipped) == shipped
+    monkeypatch.delenv("BALLFORM_BALL_WIDE_SIZE")
+    monkeypatch.setenv("BALLFORM_SHOT_MODELS", "wide")  # a replay of saved measurements
+    assert outcome_model.model_file(shipped) == wide

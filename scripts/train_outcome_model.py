@@ -86,10 +86,12 @@ def weak_labels(path: Path, confidences: set[str]) -> list:
 
 
 def collect(label_paths: list[Path], jobs_dir: Path, runs_dir: Path, workers: int,
-            weak: tuple[Path, Path, Path, set[str]] | None = None) -> list[dict]:
+            weak: tuple[Path, Path, Path, set[str]] | None = None, more_runs: list[Path] = ()) -> list[dict]:
     rows = []
     court_landmarks = ROOT / "eval" / "court_landmarks.json"
     sources = [(path, jobs_dir, runs_dir, None) for path in label_paths]
+    # The first label file's clips as measured by other detectors or settings: more rows of the same shots.
+    sources += [(label_paths[0], jobs_dir, more, None) for more in more_runs]
     if weak is not None:
         sources.append((weak[0], weak[1], weak[2], weak[3]))
     for path, jobs_dir, runs_dir, confidences in sources:
@@ -114,7 +116,8 @@ def collect(label_paths: list[Path], jobs_dir: Path, runs_dir: Path, workers: in
                         continue
                     if match.label.outcome not in ("made", "missed"):
                         continue
-                    rows.append({"set": "weak" if confidences is not None else path.stem, "job_id": job, "game": game, "label_release_s": match.label.release_s,
+                    rows.append({"set": "weak" if confidences is not None else path.stem, "runs": runs_dir.name,
+                                 "job_id": job, "game": game, "label_release_s": match.label.release_s,
                                  "made": int(match.label.outcome == "made"),
                                  "rules": CALL.get(match.shot["outcome"], -1), "features": match.shot["features"]})
         print(f"{path.name}: {len(by_job)} clips replayed in {time.time() - started:.0f} s", file=sys.stderr)
@@ -210,6 +213,9 @@ def main(argv=None) -> int:
                         help="fixed-camera labels, trained on too (grouped by video, as games)")
     parser.add_argument("--dev-only", action="store_true",
                         help="train on --labels only; --fixed is then reported as transfer")
+    parser.add_argument("--more-runs", type=Path, nargs="*", default=[],
+                        help="runs of the --labels clips by other detectors or settings, trained on too (a game's "
+                             "rows from every run are held out together); the LOGO table then has a line per run")
     parser.add_argument("--weak", type=Path, help="weak labels CSV to train on too (scripts/labeling/weak.py collect)")
     parser.add_argument("--weak-jobs", type=Path, help="the weak clips' job folders")
     parser.add_argument("--weak-runs", type=Path, default=ROOT / "eval" / "runs-weak",
@@ -229,7 +235,7 @@ def main(argv=None) -> int:
         if args.weak:
             weak = (args.weak, args.weak_jobs or args.weak.parent / "jobs", args.weak_runs,
                     set(args.weak_confidence.split(",")))
-        rows = collect(paths, args.jobs, args.runs, args.workers, weak)
+        rows = collect(paths, args.jobs, args.runs, args.workers, weak, args.more_runs)
         if args.rows:
             args.rows.write_text(json.dumps(rows))
     X = np.array([[row["features"].get(name, np.nan) for name in FEATURES] for row in rows], float)
@@ -260,6 +266,10 @@ def main(argv=None) -> int:
         print(line(f"rules, {name}", mask, y, rules))
         tag = "trained on dev, thresholds shipped" if name == "fixed" and args.dev_only else "LOGO"
         print(line(f"model, {name} ({tag})", mask, y, rules, p, lo, hi))
+    runs = np.array([row.get("runs", "") for row in rows])
+    for name in ([args.runs.name, *(r.name for r in args.more_runs)] if args.more_runs else []):
+        print(line(f"rules, dev by {name}", dev & (runs == name), y, rules))
+        print(line(f"model, dev by {name} (LOGO)", dev & (runs == name), y, rules, p, lo, hi))
     chosen = sorted({(float(a), float(b)) for a, b in zip(lo[train], hi[train])})
     print(f"\nnested-LOGO thresholds per fold (t_lo, t_hi): {chosen}")
     print(f"shipped thresholds (from all LOGO p): missed at p <= {t_lo}, made at p >= {t_hi}")

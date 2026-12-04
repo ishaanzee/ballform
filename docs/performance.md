@@ -468,3 +468,54 @@ What was decided:
   `BALLFORM_FORM_DETECTOR_SIZE`): up to 1.9x at 384, but even 576 moves the release on half the
   shots and the elbow angle by a median 4.7 degrees. Stays at 640; table in
   `docs/form-validation.md` on that branch.
+
+## what the frame loop waits on with the fast levers (2026-12-04)
+
+Traced per frame (`BALLFORM_TRACE=1`, `scripts/critical_path/trace_job.py` and
+`trace_report.py`) with the wide detector (640x384) and `pose_views=players,side_ball_crops=one`,
+warm, M3 Pro, nothing else on the GPU.
+
+- Nothing in the loop is serial that need not be. The next frame's pose started before this
+  frame's `record()` ended in 292 of 292 frames; appearance (5 ms a frame) runs inside the wait
+  for that pose. Pose is submitted on the detector thread and waits only for its own frame's
+  detection. A deeper read-ahead (`BALLFORM_READ_AHEAD=4`) gives 1.01x and identical output;
+  the default stays at 2.
+- A frame with the ball in view takes 21-23 ms: the pose run on the Neural Engine (23 ms)
+  against a 19.5 ms detector on the GPU.
+- A frame with no sure ball (26% of that clip) takes 48 ms: the side crop cannot start before
+  the previous frame's ball is chosen, and then shares the GPU with the read-ahead detector
+  (crop 31.5 ms alone, 47 ms shared).
+- The pose export kept two nearest-neighbour upsamples in float32 between casts; Core ML ran
+  them on the CPU (20 of 407 operations) and cut the Neural Engine program around them. That was the long pole, not the
+  schedule.
+
+Switches, all off by default, all change output slightly:
+
+- `BALLFORM_POSE_EXPORTS=<dir>`: pose exports rewritten by `scripts/pose_resize_on_engine.py`
+  (upsample kept in float16). Neural Engine run 25.3 -> 14.3 ms at 736x1280, 20.6 -> 12.7 ms
+  at 928x960. On 296 frames of four clips: 9334 against 9338 people, 6 cross the 0.3 cut,
+  keypoints move 0.02 px on average (p99 0.6 px, 9 of 122,099 more than 5 px).
+- `BALLFORM_BALL_ENGINES=gpu+ne-lost` (needs `BALLFORM_BALL_COREML`): the frame after one with
+  no sure ball is detected on the Neural Engine, leaving the GPU to the side crop.
+- `BALLFORM_BALL_ENGINES=gpu+ne-spare`: two read-ahead threads; the Neural Engine also takes
+  every sixth frame (`BALLFORM_BALL_NE_EVERY`), and a frame goes by the frame two before it, so
+  the choice still follows the detections alone and a clip gives the same result every run.
+
+Frame loop, ms per frame, three interleaved rounds in one warm process, no training running:
+
+| | broadcast 10 s | broadcast 7 s | b282 | 76d9 |
+|---|---|---|---|---|
+| as shipped (identical output) | 28.5 | 25.1 | 29.8 | 28.3 |
+| read-ahead 4 (identical output) | 28.4 | 24.7 | | |
+| fast pose exports | 27.5 | 23.9 | 28.5 | 27.5 |
+| lost-ball routing alone | | | 27.5 | 26.7 |
+| fast pose + lost-ball routing | 24.7 | 22.8 | 25.6 | 24.8 |
+| fast pose + spare routing | 22.3 | 20.3 (one round) | 23.1 | 23.1 |
+| detector on the Neural Engine, pose on the GPU | 28.4 | 25.0 | | |
+
+Shots were the same as shipped except: spare routing moved one release by a frame on the 7 s
+clip, and the last row moved a release on each clip. Every row gives the same output on every
+run. None of the switches is scored on the dev set. With both engines loaded evenly the first clip could reach
+about 20.5 ms (GPU: detector 19.5 ms and crop 31.5 ms; Neural Engine: pose 14.3 ms and detector
+16.8 ms); the rest is the two detectors' pre- and post-processing and the GPU shared between
+detector and crop.

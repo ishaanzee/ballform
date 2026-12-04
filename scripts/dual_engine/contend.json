@@ -1,0 +1,214 @@
+{
+ "A mlx32 alone": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  }
+ ],
+ "B mlx32 + poseNE paced (today)": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  },
+  {
+   "kind": "pose",
+   "model": "/Users/ishaanmehta/Documents/ballform/models/yolo26s-pose-736x1280-fp16.onnx",
+   "units": "CPUAndNeuralEngine",
+   "name": "poseNE@36ms",
+   "period": 36
+  }
+ ],
+ "C mlx32 + cmlNE": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  },
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "NE",
+   "name": "cmlNE"
+  }
+ ],
+ "D mlx32 + cmlNE + poseNE paced": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  },
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "NE",
+   "name": "cmlNE"
+  },
+  {
+   "kind": "pose",
+   "model": "/Users/ishaanmehta/Documents/ballform/models/yolo26s-pose-736x1280-fp16.onnx",
+   "units": "CPUAndNeuralEngine",
+   "name": "poseNE@36ms",
+   "period": 36
+  }
+ ],
+ "E mlx32 + cmlCPU": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  },
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "CPU",
+   "name": "cmlCPU"
+  }
+ ],
+ "F mlx32 + cmlCPU + poseNE paced": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  },
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "CPU",
+   "name": "cmlCPU"
+  },
+  {
+   "kind": "pose",
+   "model": "/Users/ishaanmehta/Documents/ballform/models/yolo26s-pose-736x1280-fp16.onnx",
+   "units": "CPUAndNeuralEngine",
+   "name": "poseNE@36ms",
+   "period": 36
+  }
+ ],
+ "G cmlNE + poseGPU paced (reverse)": [
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "NE",
+   "name": "cmlNE"
+  },
+  {
+   "kind": "pose",
+   "model": "/Users/ishaanmehta/Documents/ballform/models/yolo26s-pose-736x1280-fp16.onnx",
+   "units": "CPUAndGPU",
+   "name": "poseGPU@36ms",
+   "period": 36
+  }
+ ],
+ "H mlx32 + cmlNE + poseGPU paced": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  },
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "NE",
+   "name": "cmlNE"
+  },
+  {
+   "kind": "pose",
+   "model": "/Users/ishaanmehta/Documents/ballform/models/yolo26s-pose-736x1280-fp16.onnx",
+   "units": "CPUAndGPU",
+   "name": "poseGPU@36ms",
+   "period": 36
+  }
+ ],
+ "I mlx32 + cmlGPU": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  },
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "GPU",
+   "name": "cmlGPU"
+  }
+ ],
+ "J mlx32 + mlx32 (two processes)": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  },
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  }
+ ],
+ "K mlx16 + cmlNE + poseNE paced": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "precision": "fp16",
+   "name": "mlx16"
+  },
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "NE",
+   "name": "cmlNE"
+  },
+  {
+   "kind": "pose",
+   "model": "/Users/ishaanmehta/Documents/ballform/models/yolo26s-pose-736x1280-fp16.onnx",
+   "units": "CPUAndNeuralEngine",
+   "name": "poseNE@36ms",
+   "period": 36
+  }
+ ],
+ "L mlx32 + cmlNE + cmlCPU + poseNE paced": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform-detector-data/runs/m640x384-v3w/basketball-rfdetr-ballform.onnx",
+   "name": "mlx32"
+  },
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "NE",
+   "name": "cmlNE"
+  },
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/wide-full-fp16.mlmodelc",
+   "units": "CPU",
+   "name": "cmlCPU"
+  },
+  {
+   "kind": "pose",
+   "model": "/Users/ishaanmehta/Documents/ballform/models/yolo26s-pose-736x1280-fp16.onnx",
+   "units": "CPUAndNeuralEngine",
+   "name": "poseNE@36ms",
+   "period": 36
+  }
+ ],
+ "M solo cmlNE 640x640 shipped": [
+  {
+   "kind": "cml",
+   "model": "/private/tmp/claude-501/-Users-ishaanmehta-Documents/09d6a7a0-12e5-4208-8321-d1782cb003f1/scratchpad/ml/shipped-full-fp16.mlmodelc",
+   "units": "NE",
+   "size": "640x640",
+   "name": "cmlNE640",
+   "warm": 60
+  }
+ ],
+ "N solo mlx32 640x640 shipped": [
+  {
+   "kind": "mlx",
+   "model": "/Users/ishaanmehta/Documents/ballform/models/basketball-rfdetr.onnx",
+   "size": "640x640",
+   "name": "mlx32-640"
+  }
+ ]
+}

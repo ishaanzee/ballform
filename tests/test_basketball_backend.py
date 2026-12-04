@@ -210,3 +210,88 @@ def test_mlx_runtime_failure_falls_back_to_onnx_runtime_in_auto_mode(monkeypatch
 def test_explicit_mlx_backend_fails_loudly_when_unavailable(tmp_path):
     with pytest.raises(ImportError):
         BasketballDetector(tmp_path / "ball.onnx", backend="mlx")
+
+
+def test_lost_ball_routing_sends_the_frame_after_a_missing_ball_to_the_neural_engine(monkeypatch, tmp_path):
+    """BALLFORM_BALL_ENGINES=gpu+ne-lost: a whole frame goes to the Core ML program when the
+    frame before it showed no sure ball, and to the GPU otherwise; the choice follows the
+    detections alone, and a new job starts on the GPU."""
+    def outputs(ball):
+        boxes = np.tile(np.asarray([.5, .5, .1, .1], dtype=np.float32), (1, 300, 1))
+        logits = np.full((1, 300, 11), -20, dtype=np.float32)
+        if ball:
+            logits[0, 0, 1] = 5
+        return boxes, logits
+
+    balls = iter([True, False, False, True, True])
+    used = []
+
+    class Fast(FakeFast):
+        def raw(self, image, size=None):
+            used.append("gpu")
+            return outputs(next(balls))
+
+    class Engine:
+        def raw(self, image):
+            used.append("ne")
+            return outputs(next(balls))
+
+    _apple(monkeypatch)
+    monkeypatch.setenv("BALLFORM_BALL_WIDE_SIZE", "640x384")
+    monkeypatch.setenv("BALLFORM_BALL_ENGINES", "gpu+ne-lost")
+    monkeypatch.setattr(basketball_module, "_load_fast_detector", lambda path: Fast())
+    model = tmp_path / "detector.onnx"
+    model.write_bytes(b"onnx")
+    detector = BasketballDetector(model)
+    detector._wide_ne = Engine()
+    detector.use_engines()
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    for _ in range(5):
+        detector.detect(frame)
+    assert used == ["gpu", "gpu", "ne", "ne", "gpu"]
+    assert detector.wide_ne_calls == 2 and detector.wide_calls == 5
+    detector._ball_lost = True
+    detector.use_engines()
+    assert detector._ball_lost is False
+
+
+def test_spare_engine_routing_follows_the_frame_two_before_and_every_sixth(monkeypatch, tmp_path):
+    """BALLFORM_BALL_ENGINES=gpu+ne-spare: the Neural Engine takes every sixth frame and a frame
+    whose second predecessor showed no sure ball, whichever order two threads finish in."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def outputs(ball):
+        boxes = np.tile(np.asarray([.5, .5, .1, .1], dtype=np.float32), (1, 300, 1))
+        logits = np.full((1, 300, 11), -20, dtype=np.float32)
+        if ball:
+            logits[0, 0, 1] = 5
+        return boxes, logits
+
+    lost = {2, 3, 9}
+    used = {}
+
+    class Fast(FakeFast):
+        def raw(self, image, size=None):
+            used[int(image[0, 0, 0])] = "gpu"
+            return outputs(int(image[0, 0, 0]) not in lost)
+
+    class Engine:
+        def raw(self, image):
+            used[int(image[0, 0, 0])] = "ne"
+            return outputs(int(image[0, 0, 0]) not in lost)
+
+    _apple(monkeypatch)
+    monkeypatch.setenv("BALLFORM_BALL_WIDE_SIZE", "640x384")
+    monkeypatch.setenv("BALLFORM_BALL_ENGINES", "gpu+ne-spare")
+    monkeypatch.setattr(basketball_module, "_load_fast_detector", lambda path: Fast())
+    model = tmp_path / "detector.onnx"
+    model.write_bytes(b"onnx")
+    detector = BasketballDetector(model)
+    detector._wide_ne = Engine()
+    detector.use_engines()
+    frames = [np.full((1080, 1920, 3), n, np.uint8) for n in range(13)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(detector.detect_ordered, frames, range(13)))
+    expected = {n: "ne" if (n - 2 in lost or n % 6 == 5) else "gpu" for n in range(13)}
+    assert used == expected
+    assert detector.wide_ne_calls == 3 and detector.wide_calls == 13
