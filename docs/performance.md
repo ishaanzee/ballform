@@ -265,6 +265,45 @@ Not measured:
 - The 72 newer clips of `holdout4` have no saved default run to pair with.
 - Timing is three rounds per broadcast clip for the settings and main levers, two per fixed clip, and one round on one clip for the levers marked so; the first broadcast round ran under heavy CPU load from other jobs.
 
+### looking ahead for shots (`lookahead=1`, 2026-12-04)
+
+`balanced` and `fast` lose shots because full rate starts after a shot has been seen: the gather and release are read at the idle rate, and so is part of the flight (the shooting class fires at the release, full rate is held 0.3 s, and the loop is back at the idle rate until the ball nears the rim). The `lookahead` lever (`BALLFORM_SPEED_LEVERS=lookahead=1` on top of `fast` or `balanced`; off in every setting) decides before the frame loop gets there. `app/lookahead.py` (`Ahead`) reads the video 1.5 s ahead of the frame loop and runs the detector on the idle rate's frames as they are read. Each of those frames with a shooting class (jump-shot, layup-dunk, from 0.3) puts the loop at full rate from 0.5 s before it to 0.3 s after; each with the ball at a hoop (the long-footage scan's test, or the ball in `in_play`'s rim zone) from 1.5 s before to 0.3 s after. Elsewhere the loop runs at the idle rate, and `in_play`'s own switch stays on. No detector call is added (the detections made ahead are the loop's own for those frames, and the detector thread keeps running beside pose), and nothing is decoded twice; the cost is 1.5 s of analyzed-rate frames held in memory (46 frames: about 290 MB at 1080p).
+
+On dev (344 clips, 484 shots), rerun with the models (`mlx` detector, `coreml` pose on every clip), `balanced` rerun on the same code beside it:
+
+| setting | frames analyzed | time | found | found and called right | make/miss right of found | false shots |
+|---|---|---|---|---|---|---|
+| `accurate` | 100% | 1.0x | 430 | 414 | 414/430 | 40 |
+| `balanced` | 72% | 1.53x (1.27-1.82) | 421 (+1/-10, p 0.012) | 405 (+2/-11, p 0.022) | 405/421 | 40 (4 gone, 4 new) |
+| `fast` (replayed, as in the table above) | 53% | 2.22x (1.57-3.21) | 416 (+3/-17, p 0.003) | 398 (+3/-19, p < 0.001) | 398/416 | 41 (6 gone, 7 new) |
+| `fast` with `lookahead=1` | 77% | 1.68x (1.12-3.17) | 429 (+0/-1, p 1.0) | 414 (+1/-1, p 1.0) | 414/429 | 39 (1 gone) |
+
+Time is the whole job on the same three clips as above, three rounds each in one warm process with the order alternating, under load from other jobs; there is nothing to add for the look-ahead, which runs inside the frame loop. Per clip the look-ahead ran 1.34x and 1.12x on the two clips with shots (`balanced` 1.55x and 1.27x, `fast` 2.18x and 1.57x) and 3.17x on the one without (`balanced` 1.82x, `fast` 3.21x): time follows the frames analyzed, as before. No setting called a miss a make. Rerunning the frame loop from the saved default runs gave the same counts as the models did, for the look-ahead and for `balanced`.
+
+So the look-ahead keeps the shots (`balanced` loses 10 and `fast` 17; it loses 1) and is not as fast as `balanced` on clips of one possession, where it analyzes 77% of the frames against 72%. It is as fast as `fast` where no shot is near. It is not a setting: it has not been run on a holdout or on full games, and on dev alone it sits between `accurate` and `balanced` in time.
+
+The one shot still lost (`76d9081679f1` at 3.4 s, a miss whose make/miss call `accurate` does not get either): the shooting class is first seen ahead at 3.2 s and the ball at the hoop at 4.0 s, so full rate starts at 2.5 s, and the gather before that is read at 7.5 fps. A 2.0 s lead before the hoop finds it, for 83-86% of the frames.
+
+What was tried, on the 39 dev clips (61 shots) where `balanced` or `fast` changes anything, by rerunning the frame loop from the saved default runs (as above; the marks computed from the saved full-frame detections equal a real 640 scan's on 39 of 39 clips):
+
+| variant (7.5 fps idle unless it says) | frames | found (of 54) | found and called right (of 49) |
+|---|---|---|---|
+| `balanced` / `fast` | 72% / 53% (all dev) | +1/-10, +3/-17 | +2/-11, +3/-19 |
+| shooting-class marks only, 0.5 s before to 1.5 s after | 65% (5 fps idle) | +0/-6 | +0/-6 |
+| shooting-class marks only, from 1.0 / 0.5 / 0.3 s before | 68% / 62% / 59% | +1/-7, +1/-9, +1/-10 | |
+| ball-at-hoop marks only, 2.0 / 1.5 / 1.0 s before | 83% / 79% / 74% | +0/-0, +0/-2, +0/-2 | +1/-1, +1/-2, +1/-2 |
+| both; hoop lead 2.0 s, class lead 1.0 s | 86% | +0/-0 | +1/-1 |
+| both; hoop lead 1.5 s, class lead 0.5 s (**chosen**) | 79% | +0/-1 | +1/-1 |
+| both; hoop lead 1.0 s | 75-77% | +0/-2 to -3 | +1/-2 to -3 |
+| shooting-class marks only, with `in_play`'s own switch off | | +2/-12 | |
+| 5 fps idle, hoop lead 1.0 / 0.5 s | 78% / 74% | +0/-1, +0/-2 | +0/-3, +0/-4 |
+| 3 fps idle, hoop lead 0.5 s | 71% | +0/-4 | +0/-7 (p 0.016) |
+| 15 fps instead of full rate in the stretches before a ball at a hoop (2.0 s) | 69% | +0/-6 | +1/-8 (p 0.039) |
+
+- **The lead before a ball at a hoop is what finds the shots, and it is what costs.** A broadcast ball is near some rim much of the time: the hoop marks with no lead already cover about half of the dev frames, and 1.5 s before each brings the setting to 77%. Shooting-class marks alone are cheap and not enough (the class does not fire on every shot, and not on the idle rate's frames of every one that it fires on).
+- **A lower idle rate saves nothing here and costs make/miss calls**: with the stretches planned, 5 fps analyzed as many frames as 7.5 and lost 3-4 calls of 49.
+- **A separate scan pass before the frame loop was built first and dropped.** It chose the same frames, but the detector running alone cost 7.1 s on a 10 s clip that takes 47 s in full (71 ms a scanned frame against the frame loop's detector overlapping pose), even with every scanned frame's detections reused by the loop: 1.17x where `balanced` ran 1.42x in the same process. A scan at a smaller detector input (the variable-size port, 448 / 384: 21 / 18 ms a frame against 37) cannot be reused and missed 38% / 55% of the hoop marks and 48% / 60% of the class marks of the 640 scan on the same frames, so it was not scored.
+
 ## long footage: scan first, analyze the windows
 
 A full game or a practice session used to get the whole frame loop on every frame: about 3.5x real time, so a 30-minute video took close to two hours. Game-mode footage from the moving camera profile of `BALLFORM_WINDOWED_MIN_S` seconds or more (default 120) is now scanned first, and the frame loop runs only where the scan saw a shot could be (`app/windows.py`). The fixed profiles (courtside, elevated) are analyzed whole unless `BALLFORM_WINDOWED=1` asks for windows: on the two fixed test videos below the windowed result kept 15 of the 17 shots the full analysis found, against 9 of 9 on the broadcast one, because the scan reads only the full frame. Shorter clips do not run any of this: four labeled clips (two broadcast, two fixed-camera) gave byte-identical `observations.json`, the same `result.json` apart from timings and review videos that decode to the same frames before and after the change. `BALLFORM_WINDOWED=0` analyzes every frame of any video, `=1` scans a clip of any length and any profile. Windows work with the overlapped frame loop and with the `balanced` and `fast` speed settings (the scan and the window starts follow the setting's frame rate; the review video shows the idle-rate frames inside the windows).
