@@ -519,3 +519,29 @@ run. None of the switches is scored on the dev set. With both engines loaded eve
 about 20.5 ms (GPU: detector 19.5 ms and crop 31.5 ms; Neural Engine: pose 14.3 ms and detector
 16.8 ms); the rest is the two detectors' pre- and post-processing and the GPU shared between
 detector and crop.
+
+## the combined stack on the dev and blind sets (2026-12-04)
+
+The stack, moving camera only, every piece off by default: the wide detector
+(`BALLFORM_BALL_MODEL=<runs/m640x384-v3w export> BALLFORM_BALL_WIDE_SIZE=640x384`, which also
+selects the shot code's wide models and the shot verifier), `BALLFORM_SPEED_LEVERS=pose_views=players,side_ball_crops=one`,
+`BALLFORM_POSE_EXPORTS=<dir>` and `BALLFORM_BALL_ENGINES=gpu+ne-lost` with `BALLFORM_BALL_COREML=<program>`
+(coremltools on the import path; the files used are under `~/Documents/ballform-detector-data/engine-exports/`).
+It needs the variable-size branch of the detector port (`varres`).
+
+Frame loop: 24.9 ms a frame, median over the 344 dev clips as recorded during the accuracy run
+on a shared machine; the shipped default was 65 ms on the 10 s reference clip.
+
+Paired against the shipped default:
+
+| | found | found and called right | shot type right | false shots |
+|---|---|---|---|---|
+| broadcast dev, 484 shots | 430 -> 424 (+15/-21, p 0.41) | 414 -> 405 (+22/-31, p 0.27) | 337 -> 326 of 399 | 40 -> 21 (29 gone, 10 new) |
+| blind broadcast sets pooled, 304 shots | 255 -> 263 (+19/-11) | 229 -> 225 (+24/-28) | +21/-16 | 37 -> 28 (20 gone, 11 new) |
+
+The dev row flatters both sides' learned models (each was trained on dev clips); the blind row
+is the fair one. It was read once, summary-only, with real models, on the 222 holdout clips
+that have a saved default run (per set: found 51->57, 69->68, 74->76, 61->62; called right
+45->49, 65->59, 66->66, 53->51; false 3->5, 10->11, 14->6, 10->6). Make/miss on shots found
+both ways: 9 gained, 17 lost. No pooled difference is significant. Not included: the
+look-ahead rate (above), which only chooses frames and has its own blind row.
