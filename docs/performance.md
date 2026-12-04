@@ -545,3 +545,18 @@ that have a saved default run (per set: found 51->57, 69->68, 74->76, 61->62; ca
 45->49, 65->59, 66->66, 53->51; false 3->5, 10->11, 14->6, 10->6). Make/miss on shots found
 both ways: 9 gained, 17 lost. No pooled difference is significant. Not included: the
 look-ahead rate (above), which only chooses frames and has its own blind row.
+
+Timed back to back in warm processes, two rounds that agreed within 1%, four broadcast clips
+(10 s, 7 s, 5.7 s, 7 s), whole job / frame loop in seconds:
+
+| | 913adea22347 | 0978013ca460 | b282fa8293fe | 76d9081679f1 |
+|---|---|---|---|---|
+| shipped default | 20.6 / 18.7 | 13.5 / 12.1 | 12.9 / 11.6 | 15.5 / 14.0 |
+| stack | 9.5 / 7.5 | 6.4 / 5.0 | 5.7 / 4.5 | 6.8 / 5.3 |
+| stack + look-ahead (`BALLFORM_SPEED=fast`, `lookahead=1`) | 8.7 / 7.8 | 6.1 / 5.3 | 5.7 / 5.0 | 3.9 / 3.3 |
+
+The stack is 2.1-2.3x on the job and 2.4-2.6x on the frame loop; the look-ahead adds little
+where a shot is in play for most of the clip and 1.7x on the last clip. With the look-ahead on
+the stack, dev: found 425, found and called right 404, false shots 20 (against the stack
+alone: found +3/-2, called right +5/-6, false 3 gone and 2 new). Not read on the blind sets
+in combination.
