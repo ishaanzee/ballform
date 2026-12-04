@@ -26,6 +26,7 @@ import numpy as np
 import psutil
 from ultralytics import YOLO
 
+from app import trace
 from app.models import Detection, PoseFrame
 from app.game import add_court_metrics, analyze_game_shots
 from app.camera_motion import anchor_frame, build_court_map, court_json, draw_court
@@ -175,7 +176,10 @@ def _game_pose_model(name: str, loaded: list[str] | None = None
     torch_pose = _shared_model(("pose", path), lambda: TorchPose(YOLO(path), _device()), loaded)
     if request == "torch":
         return path, torch_pose, None
-    exports = {size: export_path(ROOT / "models", name, size) for size in EXPORT_SHAPES}
+    # BALLFORM_POSE_EXPORTS (an experiment): a directory of exports to use in place of models/, such as
+    # the ones scripts/pose_resize_on_engine.py writes (faster on the Neural Engine, outputs differ slightly).
+    exports_dir = Path(os.environ.get("BALLFORM_POSE_EXPORTS") or ROOT / "models")
+    exports = {size: export_path(exports_dir, name, size) for size in EXPORT_SHAPES}
     missing = [exports[size].name for size in REQUIRED_EXPORTS if not exports[size].exists()]
     exports = {size: p for size, p in exports.items() if p.exists()}
     if missing:
@@ -192,7 +196,7 @@ def _game_pose_model(name: str, loaded: list[str] | None = None
     if units not in {"CPUAndGPU", "CPUAndNeuralEngine"}:
         raise ValueError("BALLFORM_POSE_UNITS must be 'CPUAndGPU' or 'CPUAndNeuralEngine'.")
     try:
-        return path, _shared_model(("pose-coreml", name, units, side_units),
+        return path, _shared_model(("pose-coreml", name, units, side_units, str(exports_dir)),
                                    lambda: CoreMLPose(exports, torch_pose, compute_units=units,
                                                       side_units=side_units), loaded), None
     except Exception as exc:
@@ -980,10 +984,14 @@ class _FrameFeed:
         self._thread = threading.Thread(target=self._read, name="ballform-frames", daemon=True)
         self._thread.start()
 
-    def _detect_timed(self, frame):
+    def _detect_timed(self, frame, source_frame=None, sequence=None):
+        trace.set_frame(source_frame)
+        trace.mark("detect.start", source_frame)
         started = time.perf_counter()
-        objects = self.detector.detect(frame)
+        ordered = getattr(self.detector, "detect_ordered", None)
+        objects = ordered(frame, sequence) if ordered and sequence is not None else self.detector.detect(frame)
         seconds = time.perf_counter() - started
+        trace.mark("detect.done", source_frame)
         return objects, seconds, self.after_detect(frame, objects) if self.after_detect else None
 
     def _put(self, item) -> None:
@@ -996,6 +1004,7 @@ class _FrameFeed:
     def _read(self) -> None:
         try:
             source_frame = -1
+            sequence = 0       # analyzed frames handed to the detector so far
             walk = _WindowWalk(self.windows)
             while not self._stop.is_set():
                 where = walk.at(source_frame + 1)
@@ -1012,10 +1021,15 @@ class _FrameFeed:
                 source_frame += 1
                 if source_frame % self.stride:
                     continue
-                future = self.executor.submit(self._detect_timed, frame) if self.detector is not None else None
+                trace.mark("decode.done", source_frame)
+                future = (self.executor.submit(self._detect_timed, frame, source_frame, sequence)
+                          if self.detector is not None else None)
+                sequence += 1
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if self.gray else None
                 lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB) if self.lab else None
+                trace.mark("convert.done", source_frame)
                 self._put((source_frame, frame, future, gray, lab))
+                trace.mark("queued", source_frame)
             self._put(None)
         except BaseException as exc:  # noqa: BLE001 - handed to the thread iterating
             self._put(exc)
@@ -1585,7 +1599,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             resources.callback(clip_calibration.close)
         landmarker = None if game_mode else resources.enter_context(mp.tasks.vision.PoseLandmarker.create_from_options(options))
         # BALLFORM_BALL_ENGINES=gpu+ne (an experiment): two read-ahead threads, one per detector engine.
-        prefetch_threads = 2 if getattr(prefetch_detector, "wide_engines", "gpu") == "gpu+ne" else 1
+        prefetch_threads = 2 if getattr(prefetch_detector, "wide_engines", "gpu") in {"gpu+ne", "gpu+ne-spare"} else 1
         prefetch_executor = (resources.enter_context(ThreadPoolExecutor(max_workers=prefetch_threads,
                                                                         thread_name_prefix="ballform-next-frame"))
                              if prefetch_detector else None)
@@ -1599,7 +1613,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         elif court_vision and pipeline_depth >= 3 and not pace.active:
             # Decoding, the gray and Lab conversions and the detector run ahead on other threads.
             frames = _FrameFeed(capture, stride, prefetch_detector, prefetch_executor, prefetch_waits,
-                                gray=True, lab=True, windows=frame_windows, ahead=1 + prefetch_threads,
+                                gray=True, lab=True, windows=frame_windows,
+                                ahead=int(os.getenv("BALLFORM_READ_AHEAD") or 0) or 1 + prefetch_threads,
                                 after_detect=court_vision.begin_pose)
             resources.callback(frames.close)
         elif court_vision and pipeline_depth >= 3:
@@ -1619,6 +1634,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             """Wait for a started frame's poses and ball."""
             nonlocal previous_ball, prior_ball
             lap = time.perf_counter()
+            trace.mark("collect.enter", entry["frame"])
             players, landmark_maps, ball = court_vision.finish(entry.pop("job"))
             entry.update(players=players, landmark_maps=landmark_maps, ball=ball,
                          possession=court_vision.possession, unposed=court_vision.unposed,
@@ -1632,11 +1648,13 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             pace.observe(entry["frame"], ball, [box for _, box in court_vision.rims] + entry.pop("hoops"),
                          court_vision.events, width / height)
             loop_seconds["vision_finish"] += time.perf_counter() - lap
+            trace.mark("collect.leave", entry["frame"])
 
         def record(entry: dict) -> None:
             """A collected frame's CPU work: appearance, identities, the handler and net flow."""
             nonlocal processed
             lap = time.perf_counter()
+            trace.mark("record.enter", entry["frame"])
             frame, players, ball = entry["image"], entry["players"], entry["ball"]
             lab = entry["lab"]
             if lab is None and players:
@@ -1644,6 +1662,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             for pose, look in zip(players, body_looks(lab, players) if players else ()):
                 pose.appearance, pose.look = jersey_descriptor(frame, pose, lab), look
             loop_seconds["appearance"] += (after_look := time.perf_counter()) - lap
+            trace.mark("record.appearance_done", entry["frame"])
             pose_tracker.update(players)
             poses.extend(players)
             handler = handler_tracker.update(players, ball, entry["time_s"])
@@ -1660,6 +1679,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                                               else cv2.cvtColor(one_step_back, cv2.COLOR_BGR2GRAY),
                                               entry["gray"], entry["frame_rim"])
             loop_seconds["net_flow"] += time.perf_counter() - after_tracking
+            trace.mark("record.leave", entry["frame"])
             processed += 1
             if processed % 5 == 0:
                 report(min(.88, .08 + .78 * entry["frame"] / max(1, total)),
@@ -1678,6 +1698,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             if item is None:
                 break
             frame_no, frame, prefetched_objects, prefetch_seconds, *prepared = item
+            trace.mark("frame.got", frame_no)
             if prefetched_objects is not None:
                 prefetched_frames += 1
                 prefetch_ball_seconds += prefetch_seconds
@@ -1736,6 +1757,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                                                    prefetched_objects=prefetched_objects, rims=hoops,
                                                    **({"begun_pose": begun_pose} if begun_pose else {}))}
                 loop_seconds["vision_start"] += time.perf_counter() - after_cut
+                trace.mark("start.done", frame_no)
                 previous_gray = gray
                 if waiting:
                     record(waiting)
@@ -1927,7 +1949,8 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                    "ball_engines": {"wide_frames": getattr(prefetch_detector, "wide_engines", "gpu"),
                                     "wide_calls": getattr(prefetch_detector, "wide_calls", 0),
                                     "neural_engine_calls": getattr(prefetch_detector, "wide_ne_calls", 0),
-                                    "pose_units": getattr(court_vision.pose_model, "compute_units", None)}
+                                    "pose_units": getattr(court_vision.pose_model, "compute_units", None),
+                                    "pose_exports": os.environ.get("BALLFORM_POSE_EXPORTS") or None}
                    if court_vision and prefetch_detector else None,
                    "prefetch_ball_fallback": prefetch_detector.fallback_reason if prefetch_detector else None,
                    "input_size": court_vision.imgsz if court_vision else 640,
