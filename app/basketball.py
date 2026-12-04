@@ -5,6 +5,8 @@ import hashlib
 import logging
 import os
 import platform
+import queue
+import threading
 from pathlib import Path
 
 import cv2
@@ -83,6 +85,67 @@ def _wide_size():
     return width, height
 
 
+def _wide_engines():
+    """BALLFORM_BALL_ENGINES (an experiment, off by default): where whole frames read at the wide size run.
+
+    "gpu" (default) is the MLX port alone. "ne" sends them to a Core ML export of the same weights on the
+    Neural Engine; "gpu+ne" gives each of two read-ahead threads one of the two engines, so alternate
+    frames come from different engines. Both need BALLFORM_BALL_WIDE_SIZE and BALLFORM_BALL_COREML, the
+    compiled Core ML program (.mlmodelc or .mlpackage) of the detector at that size, and the coremltools
+    runtime on the import path. Crops and square images stay on the MLX port."""
+    engines = os.environ.get("BALLFORM_BALL_ENGINES", "gpu")
+    if engines not in {"gpu", "ne", "gpu+ne"}:
+        raise ValueError("BALLFORM_BALL_ENGINES must be 'gpu', 'ne' or 'gpu+ne'.")
+    return engines
+
+
+class CoreMLWideDetector:
+    """The detector as a Core ML fp16 program at one input size (the Neural Engine runs all of it),
+    in a helper process (app/coreml_worker.py says why)."""
+
+    _loaded: dict = {}
+    _load_lock = threading.Lock()
+
+    def __init__(self, path, size, units="CPU_AND_NE"):
+        import subprocess
+        import sys
+        self.size = size
+        root = Path(__file__).resolve().parent.parent
+        self._process = subprocess.Popen(
+            [sys.executable, "-m", "app.coreml_worker", str(Path(path).expanduser()), str(size[0]), str(size[1]), units],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, cwd=root)
+        if self._process.stdout.readline() != b"ready\n":
+            raise RuntimeError("The Core ML detector process did not start (is coremltools on the import path?).")
+        self._lock = threading.Lock()                           # one prediction at a time
+        self.raw(np.zeros((1080, 1920, 3), np.uint8))
+
+    @classmethod
+    def shared(cls, path, size, units="CPU_AND_NE"):
+        with cls._load_lock:
+            key = (str(path), tuple(size), units)
+            if key not in cls._loaded:
+                cls._loaded[key] = cls(path, size, units)
+            return cls._loaded[key]
+
+    def raw(self, frame):
+        small = np.ascontiguousarray(cv2.resize(frame, self.size))
+        with self._lock:
+            self._process.stdin.write(small.tobytes())
+            want, parts = 300 * 15 * 4, []
+            while want:
+                part = self._process.stdout.read(want)
+                if not part:
+                    raise RuntimeError("The Core ML detector process stopped.")
+                parts.append(part)
+                want -= len(part)
+        out = np.frombuffer(b"".join(parts), np.float32)
+        return out[:1200].reshape(1, 300, 4), out[1200:].reshape(1, 300, 11)
+
+    def close(self):
+        self._process.stdin.close()
+        self._process.wait(timeout=5)
+
+
 class BasketballDetector:
     """RF-DETR basketball detector.
 
@@ -104,7 +167,12 @@ class BasketballDetector:
         self._fast = None
         self.session = None
         self.wide_size = _wide_size()
-        self.wide_calls = self.square_calls = 0
+        self.wide_calls = self.square_calls = self.wide_ne_calls = 0
+        self.wide_engines = "gpu"
+        self._wide_ne = None
+        self._engine_turns: queue.SimpleQueue = queue.SimpleQueue()   # one token per engine ("gpu+ne")
+        for engine in ("ne", "gpu"):
+            self._engine_turns.put(engine)
         apple_silicon = platform.system() == "Darwin" and platform.machine() == "arm64"
         if backend == "mlx" or (backend == "auto" and apple_silicon):
             try:
@@ -118,6 +186,15 @@ class BasketballDetector:
                 self.fallback_reason = f"MLX detector unavailable: {type(exc).__name__}: {exc}"
                 logging.warning("%s; using ONNX Runtime", self.fallback_reason)
         self._init_onnx(backend)
+
+    def use_engines(self, engines=None):
+        """Set where wide whole frames run from BALLFORM_BALL_ENGINES (read per job, between calls)."""
+        engines = engines or _wide_engines()
+        if self._fast is None or not self.wide_size:
+            engines = "gpu"
+        if engines != "gpu" and self._wide_ne is None:
+            self._wide_ne = CoreMLWideDetector.shared(os.environ["BALLFORM_BALL_COREML"], self.wide_size)
+        self.wide_engines = engines
 
     def _init_onnx(self, backend):
         import onnxruntime as ort
@@ -175,7 +252,19 @@ class BasketballDetector:
             try:
                 if self.wide_size and frame.shape[1] >= 1.5 * frame.shape[0]:
                     self.wide_calls += 1
-                    return decode(*self._fast.raw(frame, size=self.wide_size))
+                    if self.wide_engines == "gpu":
+                        return decode(*self._fast.raw(frame, size=self.wide_size))
+                    if self.wide_engines == "ne":
+                        self.wide_ne_calls += 1
+                        return decode(*self._wide_ne.raw(frame))
+                    engine = self._engine_turns.get()           # the engine no other thread is on
+                    try:
+                        if engine == "ne":
+                            self.wide_ne_calls += 1
+                            return decode(*self._wide_ne.raw(frame))
+                        return decode(*self._fast.raw(frame, size=self.wide_size))
+                    finally:
+                        self._engine_turns.put(engine)
                 self.square_calls += 1
                 return decode(*self._fast.raw(frame))
             except Exception as exc:

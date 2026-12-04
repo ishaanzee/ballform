@@ -186,9 +186,15 @@ def _game_pose_model(name: str, loaded: list[str] | None = None
     side_units = os.environ.get("BALLFORM_SIDE_POSE_UNITS", "CPUAndGPU")
     if side_units not in {"CPUAndGPU", "CPUAndNeuralEngine"}:
         raise ValueError("BALLFORM_SIDE_POSE_UNITS must be 'CPUAndGPU' or 'CPUAndNeuralEngine'.")
+    # BALLFORM_POSE_UNITS (an experiment): the compute unit of the full view and the fitted crops,
+    # the Neural Engine unless the detector is given it (BALLFORM_BALL_ENGINES).
+    units = os.environ.get("BALLFORM_POSE_UNITS", "CPUAndNeuralEngine")
+    if units not in {"CPUAndGPU", "CPUAndNeuralEngine"}:
+        raise ValueError("BALLFORM_POSE_UNITS must be 'CPUAndGPU' or 'CPUAndNeuralEngine'.")
     try:
-        return path, _shared_model(("pose-coreml", name, side_units),
-                                   lambda: CoreMLPose(exports, torch_pose, side_units=side_units), loaded), None
+        return path, _shared_model(("pose-coreml", name, units, side_units),
+                                   lambda: CoreMLPose(exports, torch_pose, compute_units=units,
+                                                      side_units=side_units), loaded), None
     except Exception as exc:
         if request == "coreml":
             raise
@@ -1455,6 +1461,9 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             pipeline_fallback = f"Prefetch detector initialization failed: {type(exc).__name__}: {exc}"
             logging.warning("%s; analyzing one frame at a time", pipeline_fallback, exc_info=True)
             pipeline_depth = 1
+    for session in (ball_model, prefetch_detector):
+        if isinstance(session, BasketballDetector):
+            session.use_engines()          # BALLFORM_BALL_ENGINES, read per job
     static_ball_filter = static_ball_filter_enabled(profile) and game_mode
     court_vision = CandidateCourtVision(game_pose_model, ball_model, device, profile, court,
                                         static_filter=StaticBallFilter() if static_ball_filter else None,
@@ -1575,7 +1584,10 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         if clip_calibration:
             resources.callback(clip_calibration.close)
         landmarker = None if game_mode else resources.enter_context(mp.tasks.vision.PoseLandmarker.create_from_options(options))
-        prefetch_executor = (resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="ballform-next-frame"))
+        # BALLFORM_BALL_ENGINES=gpu+ne (an experiment): two read-ahead threads, one per detector engine.
+        prefetch_threads = 2 if getattr(prefetch_detector, "wide_engines", "gpu") == "gpu+ne" else 1
+        prefetch_executor = (resources.enter_context(ThreadPoolExecutor(max_workers=prefetch_threads,
+                                                                        thread_name_prefix="ballform-next-frame"))
                              if prefetch_detector else None)
         if form_overlap:
             frames = form_frames(
@@ -1587,7 +1599,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         elif court_vision and pipeline_depth >= 3 and not pace.active:
             # Decoding, the gray and Lab conversions and the detector run ahead on other threads.
             frames = _FrameFeed(capture, stride, prefetch_detector, prefetch_executor, prefetch_waits,
-                                gray=True, lab=True, windows=frame_windows,
+                                gray=True, lab=True, windows=frame_windows, ahead=1 + prefetch_threads,
                                 after_detect=court_vision.begin_pose)
             resources.callback(frames.close)
         elif court_vision and pipeline_depth >= 3:
@@ -1912,6 +1924,11 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                    "frame_pipeline_requested": pipeline_request,
                    "frame_pipeline_fallback": pipeline_fallback,
                    "prefetch_ball_backend": prefetch_detector.backend if prefetch_detector else None,
+                   "ball_engines": {"wide_frames": getattr(prefetch_detector, "wide_engines", "gpu"),
+                                    "wide_calls": getattr(prefetch_detector, "wide_calls", 0),
+                                    "neural_engine_calls": getattr(prefetch_detector, "wide_ne_calls", 0),
+                                    "pose_units": getattr(court_vision.pose_model, "compute_units", None)}
+                   if court_vision and prefetch_detector else None,
                    "prefetch_ball_fallback": prefetch_detector.fallback_reason if prefetch_detector else None,
                    "input_size": court_vision.imgsz if court_vision else 640,
                    "ball_input_size": 640 if isinstance(ball_model, BasketballDetector) else (court_vision.imgsz if court_vision else 640),
