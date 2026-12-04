@@ -72,6 +72,17 @@ def _load_fast_detector(path):
     return FastBasketballDetector(str(path), precision=precision, warmup_batch_sizes=(1, 2))
 
 
+def _wide_size():
+    """BALLFORM_BALL_WIDE_SIZE=WIDTHxHEIGHT (an experiment, off by default): the MLX backend reads whole
+    frames (width at least 1.5 times the height) at this input size, e.g. 640x384, where every other
+    image, the side crops among them, stays at 640x640. For a detector fine-tuned at that shape."""
+    text = os.environ.get("BALLFORM_BALL_WIDE_SIZE", "")
+    if not text:
+        return None
+    width, height = (int(v) for v in text.lower().split("x"))
+    return width, height
+
+
 class BasketballDetector:
     """RF-DETR basketball detector.
 
@@ -92,6 +103,8 @@ class BasketballDetector:
         self._model_path = str(path)
         self._fast = None
         self.session = None
+        self.wide_size = _wide_size()
+        self.wide_calls = self.square_calls = 0
         apple_silicon = platform.system() == "Darwin" and platform.machine() == "arm64"
         if backend == "mlx" or (backend == "auto" and apple_silicon):
             try:
@@ -160,6 +173,10 @@ class BasketballDetector:
     def detect(self, frame):
         if self._fast is not None:
             try:
+                if self.wide_size and frame.shape[1] >= 1.5 * frame.shape[0]:
+                    self.wide_calls += 1
+                    return decode(*self._fast.raw(frame, size=self.wide_size))
+                self.square_calls += 1
                 return decode(*self._fast.raw(frame))
             except Exception as exc:
                 self._fast_failed(exc)
