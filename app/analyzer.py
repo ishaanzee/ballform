@@ -53,7 +53,7 @@ from app.form_loop import DetectionMemo, DetectorPool, IdleSchedule, form_frames
 from app.form_signature import shot_signatures
 from app.possession import decode_handlers
 from app.trajectory import floor_trajectories, measure, trajectories_json
-from app import windows as shot_windows
+from app import lookahead, windows as shot_windows
 
 ROOT = Path(__file__).resolve().parents[1]
 POSE_MODEL = ROOT / "models" / "pose_landmarker_lite.task"
@@ -847,7 +847,7 @@ def _draw(frame: np.ndarray, landmarks: dict[int, tuple[float, float, float]], b
 
 def _sampled_frames(capture, stride: int, detector=None, executor=None,
                     prefetch_waits: dict[int, float] | None = None, keep: Callable[[int], bool] | None = None,
-                    windows: list[tuple[int, int]] | None = None):
+                    windows: list[tuple[int, int]] | None = None, known: dict[int, tuple] | None = None):
     """Yield source frames in order while detecting the next frame in the background.
 
     ``keep`` chooses the frames instead of ``stride`` (speed.Pace.keep, given the frame number
@@ -856,6 +856,9 @@ def _sampled_frames(capture, stride: int, detector=None, executor=None,
 
     With ``windows`` ([start, end) source frames, in order; app/windows.py) only frames inside
     them are read: the frames between are skipped in the decoder without being converted.
+
+    ``known`` holds the (objects, seconds) of detections already made for frames about to be
+    read (lookahead.Ahead.known); those frames are not detected again.
     """
     source_frame = -1
     walk = _WindowWalk(windows)
@@ -882,22 +885,39 @@ def _sampled_frames(capture, stride: int, detector=None, executor=None,
         started = time.perf_counter()
         return detector.detect(frame), time.perf_counter() - started
 
+    def begin(item):
+        if item is None:
+            return None
+        if known is not None and item[0] in known:
+            return _Known(known.pop(item[0]))
+        return executor.submit(detect_timed, item[1])
+
     current = read_next()
     if detector is None:
         while current is not None:
             yield (*current, None, 0.0)
             current = read_next()
         return
-    current_future = executor.submit(detect_timed, current[1]) if current is not None else None
+    current_future = begin(current)
     while current is not None:
         following = read_next()
-        following_future = executor.submit(detect_timed, following[1]) if following is not None else None
+        following_future = begin(following)
         wait_started = time.perf_counter()
         objects, seconds = current_future.result()
         if prefetch_waits is not None:
             prefetch_waits[current[0]] = time.perf_counter() - wait_started
         yield (*current, objects, seconds)
         current, current_future = following, following_future
+
+
+class _Known:
+    """A result that is already there, read as a future's is."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def result(self):
+        return self._value
 
 
 class _ReadAhead:
@@ -1471,6 +1491,7 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
     analyzed_fps = fps / stride
     # Which frames are analyzed: every stride-th, or fewer while the ball is not in play.
     pace = Pace(speed, fps)
+    ahead = None
     stage_times["model_loading_and_setup"] = time.perf_counter() - stage_started
     # Long footage: a detector-only scan finds where a shot can be, and the frame loop below
     # reads only those windows (app/windows.py). None on shorter clips, which run as before.
@@ -1571,6 +1592,18 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
         landmarker = None if game_mode else resources.enter_context(mp.tasks.vision.PoseLandmarker.create_from_options(options))
         prefetch_executor = (resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="ballform-next-frame"))
                              if prefetch_detector else None)
+        def look_ahead(source):
+            """The speed setting's read-ahead (app/lookahead.py): the idle rate's frames are
+            detected ahead and the frame loop runs at full rate from before each possible shot
+            they show. None when the lever is off or there is no detector thread to run it."""
+            if not (speed.lookahead and pace.adaptive and court_vision and frame_windows is None
+                    and prefetch_detector is not None and prefetch_executor is not None):
+                return None
+            reader = lookahead.Ahead(source, prefetch_detector, prefetch_executor, fps, stride,
+                                     pace.idle_stride, width / height)
+            pace.planned = reader.planned
+            return reader
+
         if form_overlap:
             frames = form_frames(
                 capture, stride, DetectorPool(form_detectors, form_memo).detect,
@@ -1589,11 +1622,14 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
             # so only the decoding runs ahead; the choice is made in order, as without the thread.
             decoder = _ReadAhead(capture)
             resources.callback(decoder.close)
-            frames = _sampled_frames(decoder, stride, prefetch_detector, prefetch_executor, prefetch_waits,
-                                     keep=pace.keep, windows=frame_windows)
+            ahead = look_ahead(decoder)
+            frames = _sampled_frames(ahead or decoder, stride, prefetch_detector, prefetch_executor, prefetch_waits,
+                                     keep=pace.keep, windows=frame_windows, known=ahead.known if ahead else None)
         else:
-            frames = _sampled_frames(capture, stride, prefetch_detector, prefetch_executor, prefetch_waits,
-                                     keep=pace.keep if pace.active else None, windows=frame_windows)
+            ahead = look_ahead(capture)
+            frames = _sampled_frames(ahead or capture, stride, prefetch_detector, prefetch_executor, prefetch_waits,
+                                     keep=pace.keep if pace.active else None, windows=frame_windows,
+                                     known=ahead.known if ahead else None)
         # Game mode: the frame whose detection has been started and not yet collected.
         waiting: dict | None = None
 
@@ -1872,7 +1908,9 @@ def _analyze_video(input_path: Path, output_dir: Path, rim: tuple[float, float, 
                            "frames_analyzed": processed,
                            # False on a fixed camera asked for a faster setting: it ran in full.
                            "setting_applied": speed.name == "accurate" or profile in MEASURED_PROFILES,
-                           "frames_added_while_ball_in_play": pace.extra_frames} if game_mode else None,
+                           "frames_added_while_ball_in_play": pace.extra_frames,
+                           **({"looked_ahead": {**ahead.report(), "frames_added_in_planned_stretches": pace.planned_frames}}
+                              if ahead else {})} if game_mode else None,
         "camera_profile": profile, "court_polygon": court, "court_polygon_ignored": court_ignored,
         "court_calibration": _court_summary(court_map, court_landmarks, fps) if court_map else None,
         "court_auto_calibration": court_auto,

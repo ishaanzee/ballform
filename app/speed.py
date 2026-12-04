@@ -10,6 +10,7 @@ one with the ``speed`` form field, else ``BALLFORM_SPEED``, else ``accurate``.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 import os
 from dataclasses import asdict, dataclass, replace
 
@@ -45,6 +46,9 @@ class Speed:
     side_ball_crops: str = "both"
     # Fixed cameras: source-resolution detector crops at the hoop and the predicted ball.
     native_crops: bool = True
+    # With an idle rate: run the detector ahead of the frame loop and analyze at full rate
+    # from before each possible shot (app/lookahead.py), instead of only once one is seen.
+    lookahead: bool = False
 
     def stride(self, fps: float) -> int:
         return max(1, math.ceil(fps / self.analyzed_fps))
@@ -141,8 +145,11 @@ class Pace:
     the make/miss evidence was built on; over a longer step the motion reads larger.
     """
 
-    def __init__(self, speed: Speed, fps: float):
+    def __init__(self, speed: Speed, fps: float, planned: Callable[[int], bool] | None = None):
         self.stride, self.idle_stride = speed.stride(fps), speed.idle_stride(fps)
+        # Whether a frame is in a stretch of full rate planned ahead (lookahead.Ahead.planned).
+        self.planned = planned or (lambda frame: False)
+        self.planned_frames = 0
         self.step = Speed().stride(fps)
         self.adaptive = self.idle_stride != self.stride
         # Whether it has anything to do: frames to choose, or skipped images to keep.
@@ -154,11 +161,13 @@ class Pace:
         self._skipped: dict[int, object] = {}
 
     def keep(self, frame: int, image=None) -> bool:
-        if frame % self.idle_stride and (frame % self.stride or frame > self.until):
+        planned = self.planned(frame)
+        if frame % self.idle_stride and (frame % self.stride or (frame > self.until and not planned)):
             self._skipped = {n: kept for n, kept in self._skipped.items() if n > frame - self.step}
             self._skipped[frame] = image
             return False
         self.extra_frames += frame % self.idle_stride != 0
+        self.planned_frames += planned and frame % self.idle_stride != 0
         if frame - self.step in self._skipped:
             self.before[frame] = self._skipped[frame - self.step]
         self._skipped = {}
