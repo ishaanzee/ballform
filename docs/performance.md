@@ -280,7 +280,16 @@ On dev (344 clips, 484 shots), rerun with the models (`mlx` detector, `coreml` p
 
 Time is the whole job on the same three clips as above, three rounds each in one warm process with the order alternating, under load from other jobs; there is nothing to add for the look-ahead, which runs inside the frame loop. Per clip the look-ahead ran 1.34x and 1.12x on the two clips with shots (`balanced` 1.55x and 1.27x, `fast` 2.18x and 1.57x) and 3.17x on the one without (`balanced` 1.82x, `fast` 3.21x): time follows the frames analyzed, as before. No setting called a miss a make. Rerunning the frame loop from the saved default runs gave the same counts as the models did, for the look-ahead and for `balanced`.
 
-So the look-ahead keeps the shots (`balanced` loses 10 and `fast` 17; it loses 1) and is not as fast as `balanced` on clips of one possession, where it analyzes 77% of the frames against 72%. It is as fast as `fast` where no shot is near. It is not a setting: it has not been run on a holdout or on full games, and on dev alone it sits between `accurate` and `balanced` in time.
+The four blind broadcast holdouts pooled (222 clips, 304 shots, as for the settings above), scored once with the setting frozen, summary-only, by rerunning the frame loop from the saved default runs; on dev that rerun reproduced the run with the models shot for shot (and `accurate` 430 / 414 / 40), and on the holdouts the same code reproduced the three rows of the settings table:
+
+| setting | frames analyzed | found | found and called right | false shots | misses called made |
+|---|---|---|---|---|---|
+| `accurate` | 100% | 255/304 | 229/304 | 37 | 4 |
+| `balanced` | 71% | 250 (+3/-8, p 0.23) | 226 (+4/-7, p 0.55) | 35 (4 gone, 2 new) | 6 |
+| `fast` | 53% | 242 (+5/-18, p 0.011) | 220 (+8/-17, p 0.11) | 36 (5 gone, 4 new) | 6 |
+| `fast` with `lookahead=1` | 76% | 255 (+0/-0) | 228 (+0/-1, p 1.0) | 36 (1 gone) | 4 |
+
+So the look-ahead keeps the shots, on dev (`balanced` loses 10 and `fast` 17; it loses 1) and on the holdouts (8 and 18; none), and is not as fast as `balanced` on clips of one possession, where it analyzes 76-77% of the frames against 71-72%. It is as fast as `fast` where no shot is near. It is not a setting: it has not been run on full games, and on clips it sits between `accurate` and `balanced` in time.
 
 The one shot still lost (`76d9081679f1` at 3.4 s, a miss whose make/miss call `accurate` does not get either): the shooting class is first seen ahead at 3.2 s and the ball at the hoop at 4.0 s, so full rate starts at 2.5 s, and the gather before that is read at 7.5 fps. A 2.0 s lead before the hoop finds it, for 83-86% of the frames.
 
